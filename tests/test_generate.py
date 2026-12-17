@@ -62,15 +62,134 @@ class Repo:
             (d / "env.yaml").write_text(yaml.safe_dump(e))
             (d / "release.yaml").write_text(yaml.safe_dump(r))
 
-    def plan(self):
+    def plan(self, everything=False):
+        """Generated values files by path (and, with everything, every file as a list of documents)."""
         out, notes = g.plan(self.dir, yaml.safe_load(HUB_DEMO.read_text()))
-        return {str(p.relative_to(self.dir)): yaml.safe_load(t) for p, t in out.items()}, notes
+        files = {str(p.relative_to(self.dir)): [d for d in yaml.safe_load_all(t) if d] for p, t in out.items()}
+        if everything:
+            return files, notes
+        return {k: v[0] for k, v in files.items() if k.startswith("environments/")}, notes
+
+    def settings(self, **over):
+        st = yaml.safe_load((self.dir / "sbp-ds.yaml").read_text())
+        st.update(over)
+        (self.dir / "sbp-ds.yaml").write_text(yaml.safe_dump(st))
 
     def __enter__(self):
         return self
 
     def __exit__(self, *_):
         shutil.rmtree(self.dir)
+
+
+class ArgoCD(unittest.TestCase):
+    def files(self, prof=None, envs=None, **settings):
+        with Repo(prof, envs) as repo:
+            if settings:
+                repo.settings(**settings)
+            return repo.plan(everything=True)
+
+    def test_one_application_per_environment_from_the_packaged_chart(self):
+        files, _ = self.files(envs={"dev": (env(), release()), "demo": (env("demo"), release())})
+        for name in ("dev", "demo"):
+            app = files[f"argocd/generated/app-{name}-sbp-ih.yaml"][0]
+            self.assertEqual(app["metadata"]["name"], f"sample-bank-uk-{name}-sbp-ih")
+            chart, envsrc = app["spec"]["sources"]
+            self.assertEqual((chart["chart"], chart["targetRevision"]), ("pbp", "2026.12.1"))
+            self.assertEqual(chart["helm"]["releaseName"], f"pbp-{name}")
+            self.assertEqual(chart["helm"]["valueFiles"], [
+                f"$env/environments/{name}/generated/sbp-ih-values.yaml",
+                f"$env/environments/{name}/generated/sbp-o11y-values.yaml"])     # OCI: the chart's defaults
+            self.assertEqual(envsrc["ref"], "env")
+            self.assertEqual(app["spec"]["destination"]["namespace"], f"pbp-{name}")
+            self.assertEqual(app["spec"]["syncPolicy"]["automated"], {"prune": True, "selfHeal": True})
+
+    def test_other_clouds_add_the_chart_values_file_first(self):
+        files, notes = self.files(envs={"dev": (env(cloud="aws"), release())})
+        vf = files["argocd/generated/app-dev-sbp-ih.yaml"][0]["spec"]["sources"][0]["helm"]["valueFiles"]
+        self.assertEqual(vf[0], "values-aws.yaml")
+        self.assertNotIn("argocd/bootstrap/oci.yaml", files)
+        self.assertTrue(any("step 8" in n for n in notes))
+
+    def test_env_repo_path_prefixes_value_files_and_root(self):
+        files, _ = self.files(envRepo={"url": "https://github.com/o/r", "revision": "main", "path": "banks/x"})
+        app = files["argocd/generated/app-dev-sbp-ih.yaml"][0]
+        self.assertTrue(app["spec"]["sources"][0]["helm"]["valueFiles"][0].startswith("$env/banks/x/environments/"))
+        self.assertEqual(files["argocd/generated/root.yaml"][0]["spec"]["source"]["path"], "banks/x/argocd/generated")
+
+    def test_projects_allow_only_this_banks_sources_and_namespaces(self):
+        files, _ = self.files(envs={"dev": (env(), release()), "demo": (env("demo"), release())})
+        bank, root = files["argocd/generated/projects.yaml"]
+        self.assertEqual(sorted(d["namespace"] for d in bank["spec"]["destinations"]), ["pbp-demo", "pbp-dev"])
+        self.assertEqual(len(bank["spec"]["sourceRepos"]), 2)
+        self.assertEqual(bank["spec"]["clusterResourceWhitelist"], [{"group": "", "kind": "Namespace"}])
+        self.assertEqual(root["spec"]["destinations"], [{"server": g.IN_CLUSTER, "namespace": "argocd"}])
+        self.assertEqual({k["kind"] for k in root["spec"]["namespaceResourceWhitelist"]}, {"Application", "AppProject"})
+
+    def test_root_application_manages_the_generated_folder(self):
+        files, _ = self.files()
+        root = files["argocd/generated/root.yaml"][0]
+        self.assertEqual(root["spec"]["project"], "sbp-sample-bank-uk-root")
+        self.assertEqual(root["spec"]["source"]["path"], "argocd/generated")
+
+    def test_oci_bootstrap_reads_credentials_from_the_vault(self):
+        files, _ = self.files()
+        store, git, chart = files["argocd/bootstrap/oci.yaml"]
+        self.assertEqual(store["kind"], "ClusterSecretStore")
+        self.assertEqual(store["spec"]["provider"]["oracle"]["principalType"], "InstancePrincipal")
+        for es in (git, chart):
+            self.assertEqual(es["apiVersion"], "external-secrets.io/v1")
+            self.assertTrue(all(d["remoteRef"]["key"].startswith("sbp-") for d in es["spec"]["data"]))
+        self.assertEqual(git["spec"]["target"]["template"]["data"]["url"], "https://github.com/aravindvks")
+        self.assertEqual(chart["spec"]["target"]["template"]["data"]["enableOCI"], "true")
+        text = (TEMPLATE / "argocd/bootstrap/oci.yaml").read_text()
+        self.assertNotIn("ghp_", text)                       # no token ever written
+
+    def test_http_chart_repository_needs_no_chart_credentials(self):
+        files, _ = self.files(charts={"url": "https://charts.example.com", "oci": False})
+        self.assertEqual(len(files["argocd/bootstrap/oci.yaml"]), 2)
+
+    def test_one_vault_per_cluster(self):
+        other = env("demo")
+        other["secrets"] = {"vaultId": "ocid1.vault.other"}
+        with Repo(envs={"dev": (env(), release()), "demo": (other, release())}) as repo:
+            with self.assertRaises(g.ProfileError) as ctx:
+                repo.plan()
+        self.assertIn("share one OCI Vault", str(ctx.exception))
+
+    def test_namespaces_must_differ(self):
+        with Repo(envs={"dev": (env(namespace="pbp"), release()), "demo": (env("demo", namespace="pbp"), release())}) as repo:
+            with self.assertRaises(g.ProfileError) as ctx:
+                repo.plan()
+        self.assertIn("different namespaces", str(ctx.exception))
+
+    def test_settings_are_checked(self):
+        for bad, fragment in [({"charts": {"url": "oci://x/y", "oci": True}}, "without a scheme"),
+                              ({"charts": {"url": "x/y", "oci": False}}, "http(s) Helm repository"),
+                              ({"envRepo": {"url": "git@github.com:o/r", "revision": "main"}}, "https address"),
+                              ({"envRepo": {"url": "https://g/o/r", "revision": "main", "path": "../x"}}, "inside")]:
+            with self.subTest(bad=bad), Repo() as repo:
+                repo.settings(**bad)
+                with self.assertRaises(g.ProfileError) as ctx:
+                    repo.plan()
+                self.assertIn(fragment, str(ctx.exception))
+
+    def test_release_is_a_chart_version(self):
+        r = release()
+        r["release"] = "2026.01.3"
+        with Repo(envs={"dev": (env(), r)}) as repo:
+            with self.assertRaises(g.ProfileError) as ctx:
+                repo.plan()
+        self.assertIn("no leading zeros", str(ctx.exception))
+
+    def test_files_no_longer_generated_are_removed(self):
+        with Repo(envs={"dev": (env(), release()), "demo": (env("demo"), release())}) as repo:
+            self.assertEqual(g.main([str(repo.dir)]), 0)
+            shutil.rmtree(repo.dir / "environments" / "demo")
+            self.assertEqual(g.main([str(repo.dir), "--check"]), 1)      # app-demo is stale
+            self.assertEqual(g.main([str(repo.dir)]), 0)
+            self.assertFalse((repo.dir / "argocd/generated/app-demo-sbp-ih.yaml").exists())
+            self.assertEqual(g.main([str(repo.dir), "--check"]), 0)
 
 
 class ParityWithHubCI(unittest.TestCase):
@@ -148,6 +267,9 @@ class Rules(unittest.TestCase):
     def test_template_generates_dev_and_demo_and_skips_planned(self):
         out, notes = g.plan(TEMPLATE, yaml.safe_load(HUB_DEMO.read_text()))
         self.assertEqual(sorted(str(p.relative_to(TEMPLATE)) for p in out), [
+            "argocd/bootstrap/oci.yaml",
+            "argocd/generated/app-demo-sbp-ih.yaml", "argocd/generated/app-dev-sbp-ih.yaml",
+            "argocd/generated/projects.yaml", "argocd/generated/root.yaml",
             "environments/demo/generated/sbp-ih-values.yaml", "environments/demo/generated/sbp-o11y-values.yaml",
             "environments/dev/generated/sbp-ih-values.yaml", "environments/dev/generated/sbp-o11y-values.yaml"])
         self.assertIn("prod: planned, nothing generated", notes)

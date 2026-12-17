@@ -42,3 +42,138 @@ jobs:
             helm template pbp hub/deploy/helm/pbp -f "$d/sbp-ih-values.yaml" -f "$d/sbp-o11y-values.yaml" > /tmp/out.yaml
             grep -c '^kind: Deployment' /tmp/out.yaml
           done
+
+  # Step 2's proof: Argo CD, installed as the bootstrap installs it, deploys the template bank's dev and demo
+  # environments from Git into a throwaway kind cluster, using the hub chart packaged by scripts/package-hub-chart.sh,
+  # then puts back a change made by hand. Needs SBP_IH_READ_TOKEN (read access to the hub and to this repository).
+  # Health is not checked: the hub's images, database, Kafka and Temporal are not in kind (the hub's own CI runs them).
+  argocd-kind:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TEMPLATE: template/sbp-env-template
+    steps:
+      - uses: actions/checkout@v5
+      - id: token
+        run: echo "present=${{ secrets.SBP_IH_READ_TOKEN != '' }}" >> "$GITHUB_OUTPUT"
+      - if: steps.token.outputs.present != 'true'
+        run: echo "::notice::SBP_IH_READ_TOKEN not set; Argo CD in kind skipped"
+      - if: steps.token.outputs.present == 'true'
+        id: release
+        run: |
+          pip install pyyaml==6.0.2
+          python3 - >> "$GITHUB_OUTPUT" <<'PY'
+          import yaml
+          r = yaml.safe_load(open("template/sbp-env-template/environments/dev/release.yaml"))
+          print("version=" + r["release"]); print("commit=" + r["products"]["sbp-ih"]["commit"])
+          PY
+      - if: steps.token.outputs.present == 'true'
+        uses: actions/checkout@v5
+        with:
+          repository: aravindvks/sutherland-banking-platform
+          ref: ${{ steps.release.outputs.commit }}
+          path: hub
+          token: ${{ secrets.SBP_IH_READ_TOKEN }}
+      - if: steps.token.outputs.present == 'true'
+        uses: azure/setup-helm@v4
+      - if: steps.token.outputs.present == 'true'
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: sbp-ds
+      - if: steps.token.outputs.present == 'true'
+        name: Package the hub chart and serve it on the cluster's network
+        run: |
+          scripts/package-hub-chart.sh hub "${{ steps.release.outputs.version }}" "$RUNNER_TEMP/charts"
+          helm repo index "$RUNNER_TEMP/charts"
+          docker run -d --name sbp-charts --network kind -v "$RUNNER_TEMP/charts:/usr/share/nginx/html:ro" nginx:1.27-alpine
+          ip=$(docker inspect -f '{{ (index .NetworkSettings.Networks "kind").IPAddress }}' sbp-charts)
+          echo "CHARTS=http://$ip" >> "$GITHUB_ENV"
+      - if: steps.token.outputs.present == 'true'
+        name: Install Argo CD and External Secrets as the bootstrap does, plus the Prometheus Operator's CRDs
+        run: |
+          source bootstrap/versions.env
+          helm repo add argo https://argoproj.github.io/argo-helm
+          helm repo add external-secrets https://charts.external-secrets.io
+          helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+          helm install external-secrets external-secrets/external-secrets --version "$EXTERNAL_SECRETS_CHART_VERSION" \
+            -n external-secrets --create-namespace --set installCRDs=true --wait
+          helm install argocd argo/argo-cd --version "$ARGOCD_CHART_VERSION" \
+            -n argocd --create-namespace -f bootstrap/argocd-values.yaml --wait
+          helm install prometheus-operator-crds prometheus-community/prometheus-operator-crds -n kube-system
+      - if: steps.token.outputs.present == 'true'
+        name: Repository credentials (in a bank they come from the vault; here the CI secret stands in)
+        env:
+          TOKEN: ${{ secrets.SBP_IH_READ_TOKEN }}
+        run: |
+          kubectl -n argocd create secret generic sbp-git-credentials --from-literal=type=git \
+            --from-literal=url=https://github.com/aravindvks --from-literal=username=sbp-ds --from-literal=password="$TOKEN"
+          kubectl -n argocd label secret sbp-git-credentials argocd.argoproj.io/secret-type=repo-creds
+      - if: steps.token.outputs.present == 'true'
+        name: Generate the bank's Argo CD objects, pointed at the commit under test, and apply them
+        env:
+          REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          cp -r "$TEMPLATE" "$RUNNER_TEMP/env"
+          python3 - <<PY
+          import yaml
+          p = "$RUNNER_TEMP/env/sbp-ds.yaml"
+          s = yaml.safe_load(open(p))
+          s["envRepo"] = {"url": "https://github.com/${{ github.repository }}", "revision": "$REVISION", "path": "$TEMPLATE"}
+          s["charts"] = {"url": "$CHARTS", "oci": False}
+          yaml.safe_dump(s, open(p, "w"))
+          PY
+          python3 generator/generate.py "$RUNNER_TEMP/env"
+          # No Kafka Connect in kind, so no outbox connector to register: drop the hub's post-sync Job here only.
+          for f in "$RUNNER_TEMP"/env/argocd/generated/app-*.yaml; do
+            python3 - "$f" <<'PY'
+          import sys, yaml
+          docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+          for d in docs:
+              d["spec"]["sources"][0]["helm"]["parameters"] = [{"name": "connect.registerOutbox", "value": "false"}]
+          yaml.safe_dump_all(docs, open(sys.argv[1], "w"))
+          PY
+          done
+          # The root Application is left out: it would follow the committed settings, not this run's.
+          kubectl apply -f "$RUNNER_TEMP/env/argocd/generated/projects.yaml" $(printf -- '-f %s ' "$RUNNER_TEMP"/env/argocd/generated/app-*.yaml)
+      - if: steps.token.outputs.present == 'true'
+        name: Argo CD syncs dev and demo; prod and DR stay planned
+        run: |
+          for i in $(seq 1 60); do
+            s=$(kubectl -n argocd get applications -l sbp.sutherland/bank=sample-bank-uk \
+                -o jsonpath='{range .items[*]}{.metadata.name}={.status.sync.status} {end}')
+            echo "$s"
+            [[ "$s" == *"sample-bank-uk-dev-sbp-ih=Synced"* && "$s" == *"sample-bank-uk-demo-sbp-ih=Synced"* ]] && ok=1 && break
+            sleep 10
+          done
+          [[ -n "${ok:-}" ]] || { kubectl -n argocd get applications -o yaml; exit 1; }
+          ! kubectl -n argocd get application sample-bank-uk-prod-sbp-ih 2>/dev/null
+          ! kubectl -n argocd get application sample-bank-uk-dr-sbp-ih 2>/dev/null
+      - if: steps.token.outputs.present == 'true'
+        name: What Argo CD deployed matches the bank profile and release
+        run: |
+          set -x
+          commit="${{ steps.release.outputs.commit }}"
+          for env in dev demo; do
+            ns=pbp-$env
+            test "$(kubectl -n $ns get cm pbp-config -o jsonpath='{.data.PBP_MARKET}')" = uk
+            test "$(kubectl -n $ns get cm pbp-config -o jsonpath='{.data.PBP_BANK_CODE}')" = 200001
+            test "$(kubectl -n $ns get cm pbp-config -o jsonpath='{.data.PBP_ENV}')" = $env
+            test "$(kubectl -n $ns get cm pbp-config -o jsonpath='{.data.ESSENCE_MODE}')" = simulator
+            [[ "$(kubectl -n $ns get deploy bff -o jsonpath='{.spec.template.spec.containers[0].image}')" == *":$commit" ]]
+            kubectl -n $ns get deploy vendor-simulator credit-adapter recon-service thredd-adapter ehi-responder
+            test "$(kubectl -n $ns get externalsecret pbp-secrets -o jsonpath='{.spec.secretStoreRef.name}')" = oci-vault
+            # O11y: scraping on, and the packaged files arrived (alert and SLO rules, every dashboard in the hub)
+            test "$(kubectl -n $ns get podmonitor -o name | wc -l)" -ge 1
+            kubectl -n $ns get prometheusrule pbp-alerts pbp-slos
+            test "$(kubectl -n $ns get cm -l grafana_dashboard=1 -o name | wc -l)" -eq "$(ls hub/infra/observability/grafana/dashboards/*.json | wc -l)"
+          done
+      - if: steps.token.outputs.present == 'true'
+        name: A change made by hand in the cluster is put back from Git
+        run: |
+          kubectl -n pbp-dev patch cm pbp-config --type merge -p '{"data":{"PBP_MARKET":"us"}}'
+          for i in $(seq 1 36); do
+            m=$(kubectl -n pbp-dev get cm pbp-config -o jsonpath='{.data.PBP_MARKET}')
+            [[ "$m" == uk ]] && echo "put back after ~$((i*5))s" && exit 0
+            sleep 5
+          done
+          kubectl -n argocd get application sample-bank-uk-dev-sbp-ih -o yaml; exit 1

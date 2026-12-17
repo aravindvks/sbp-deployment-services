@@ -3,14 +3,19 @@
 
 Reads, in an environments repository (sbp-env-<bank>):
   bank-profile.yaml                     the bank: market, bank code, modules, partners, O11y backend
+  sbp-ds.yaml                           where this repository and the hub's packaged chart live, for Argo CD
   environments/<env>/env.yaml           the environment: cloud, region, size, partner targets, addresses
   environments/<env>/release.yaml       the product versions this environment runs
 
 Writes, for every environment that is not marked planned:
   environments/<env>/generated/sbp-ih-values.yaml     values for the hub chart (deploy/helm/pbp)
   environments/<env>/generated/sbp-o11y-values.yaml   the O11y switches of the same chart
+and for the bank:
+  argocd/generated/          Argo CD: the bank's projects, one Application per environment, and the root
+                             Application that keeps them (and itself) in step with Git
+  argocd/bootstrap/oci.yaml  what the one-time bootstrap applies on OCI: the vault store and Argo CD's credentials
 
-Argo CD (step 2) renders the hub chart with values-<cloud>.yaml from the chart, then these two files.
+Argo CD renders the hub's packaged chart with values-<cloud>.yaml from the chart, then the two generated files.
 
   python3 generator/generate.py <repo>            write generated/ for every environment
   python3 generator/generate.py <repo> --check    write nothing; exit 1 if generated/ is missing or out of date
@@ -37,6 +42,8 @@ SECRET_STORES = {"oci": "oci-vault", "azure": "azure-key-vault", "aws": "aws-sec
 ENVIRONMENTS = ["dev", "demo", "prod", "dr"]
 PRODUCTION = ["prod", "dr"]
 SIZES = ["small", "standard"]
+IN_CLUSTER = "https://kubernetes.default.svc"
+SEMVER = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")   # Helm chart versions: no leading zeros
 
 # Partner role -> (vendors SBP-IH has an adapter for, the hub setting that picks simulator or sandbox,
 #                  the modules that need the role; empty = always)
@@ -146,7 +153,8 @@ def validate_env(e, name, profile, where):
 
 def validate_release(r, profile, where):
     check_kind(r, "Release", where)
-    need(isinstance(r.get("release"), str) and r["release"], where, "release is required")
+    need(isinstance(r.get("release"), str) and SEMVER.fullmatch(r["release"]), where,
+         "release must be a quoted version like \"2026.12.1\" (no leading zeros): it is the hub chart's version")
     ih = (r.get("products") or {}).get("sbp-ih")
     need(isinstance(ih, dict), where, "products.sbp-ih is required")
     need(isinstance(ih.get("commit"), str) and re.fullmatch(r"[0-9a-f]{7,40}", ih["commit"]), where,
@@ -198,6 +206,152 @@ def o11y_values(profile, env):
     }}
 
 
+def validate_settings(st, where="sbp-ds.yaml"):
+    check_kind(st, "DeploymentSettings", where)
+    repo = st.get("envRepo") or {}
+    need(isinstance(repo.get("url"), str) and repo["url"].startswith("https://"), where,
+         "envRepo.url must be the https address of this repository")
+    need(isinstance(repo.get("revision"), str) and repo["revision"], where, "envRepo.revision is required (a branch)")
+    path = repo.get("path", ".")
+    need(isinstance(path, str) and not path.startswith("/") and ".." not in path.split("/"), where,
+         "envRepo.path must be relative, inside the repository")
+    charts = st.get("charts") or {}
+    need(isinstance(charts.get("url"), str) and charts["url"], where,
+         "charts.url is required: the registry holding the hub's packaged chart")
+    need(isinstance(charts.get("oci"), bool), where, "charts.oci must be true (an OCI registry) or false")
+    if charts["oci"]:
+        need("://" not in charts["url"], where, "with charts.oci, give charts.url without a scheme (Argo CD's form)")
+    else:
+        need(charts["url"].startswith(("https://", "http://")), where, "charts.url must be an http(s) Helm repository")
+
+
+def in_repo(settings, *parts):
+    """A path inside the environments repository, as Argo CD sees it."""
+    base = (settings["envRepo"].get("path") or ".").strip("/")
+    return "/".join(([] if base in ("", ".") else [base]) + list(parts))
+
+
+def labels(profile, **more):
+    return {"app.kubernetes.io/part-of": "sbp", "sbp.sutherland/bank": profile["bank"], **more}
+
+
+def argocd_application(profile, settings, env, release):
+    name = env["environment"]
+    gen = in_repo(settings, "environments", name, "generated")
+    value_files = ([] if env["cloud"] == "oci" else [f"values-{env['cloud']}.yaml"]) + [
+        f"$env/{gen}/sbp-ih-values.yaml", f"$env/{gen}/sbp-o11y-values.yaml"]
+    return {
+        "apiVersion": "argoproj.io/v1alpha1",
+        "kind": "Application",
+        "metadata": {
+            "name": f"{profile['bank']}-{name}-sbp-ih",
+            "namespace": "argocd",
+            "labels": labels(profile, **{"sbp.sutherland/environment": name, "sbp.sutherland/product": "sbp-ih"}),
+            "annotations": {"sbp.sutherland/release": release["release"],
+                            "sbp.sutherland/sbp-ih-commit": release["products"]["sbp-ih"]["commit"]},
+        },
+        "spec": {
+            "project": f"sbp-{profile['bank']}",
+            "destination": {"server": IN_CLUSTER, "namespace": env_namespace(env)},
+            "sources": [
+                {"repoURL": settings["charts"]["url"], "chart": "pbp", "targetRevision": release["release"],
+                 "helm": {"releaseName": f"pbp-{name}", "valueFiles": value_files}},
+                {"repoURL": settings["envRepo"]["url"], "targetRevision": settings["envRepo"]["revision"],
+                 "ref": "env"},
+            ],
+            "syncPolicy": {
+                "automated": {"prune": True, "selfHeal": True},
+                "syncOptions": ["CreateNamespace=true", "ServerSideApply=true"],
+                "retry": {"limit": 5, "backoff": {"duration": "30s", "factor": 2, "maxDuration": "10m"}},
+            },
+        },
+    }
+
+
+def env_namespace(env):
+    return env.get("namespace") or f"pbp-{env['environment']}"
+
+
+def argocd_projects(profile, settings, envs):
+    bank = profile["bank"]
+    return [
+        {"apiVersion": "argoproj.io/v1alpha1", "kind": "AppProject",
+         "metadata": {"name": f"sbp-{bank}", "namespace": "argocd", "labels": labels(profile)},
+         "spec": {
+             "description": f"SBP for {profile['name']}: the hub chart, from this bank's repositories only",
+             "sourceRepos": sorted({settings["charts"]["url"], settings["envRepo"]["url"]}),
+             "destinations": [{"server": IN_CLUSTER, "namespace": env_namespace(e)} for e in envs],
+             "clusterResourceWhitelist": [{"group": "", "kind": "Namespace"}],
+             "orphanedResources": {"warn": True},
+         }},
+        {"apiVersion": "argoproj.io/v1alpha1", "kind": "AppProject",
+         "metadata": {"name": f"sbp-{bank}-root", "namespace": "argocd", "labels": labels(profile)},
+         "spec": {
+             "description": f"SBP for {profile['name']}: Argo CD's own objects for this bank, from its environments repository",
+             "sourceRepos": [settings["envRepo"]["url"]],
+             "destinations": [{"server": IN_CLUSTER, "namespace": "argocd"}],
+             "clusterResourceWhitelist": [],
+             "namespaceResourceWhitelist": [{"group": "argoproj.io", "kind": "Application"},
+                                            {"group": "argoproj.io", "kind": "AppProject"}],
+         }},
+    ]
+
+
+def argocd_root(profile, settings):
+    bank = profile["bank"]
+    return {
+        "apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
+        "metadata": {"name": f"{bank}-root", "namespace": "argocd", "labels": labels(profile)},
+        "spec": {
+            "project": f"sbp-{bank}-root",
+            "destination": {"server": IN_CLUSTER, "namespace": "argocd"},
+            "source": {"repoURL": settings["envRepo"]["url"], "targetRevision": settings["envRepo"]["revision"],
+                       "path": in_repo(settings, "argocd", "generated")},
+            "syncPolicy": {"automated": {"prune": True, "selfHeal": True}},
+        },
+    }
+
+
+def oci_bootstrap(profile, settings, oci_envs):
+    vaults = {(e["secrets"]["vaultId"], e["region"]) for e in oci_envs}
+    need(len(vaults) == 1, "environments/*/env.yaml",
+         "environments in one cluster share one OCI Vault (one ClusterSecretStore); "
+         f"found {len(vaults)} vault and region pairs")
+    vault, region = vaults.pop()
+    repo_url = settings["envRepo"]["url"]
+    owner = repo_url.rstrip("/").rsplit("/", 1)[0]       # credentials for every repository of that owner
+    store = {"apiVersion": "external-secrets.io/v1", "kind": "ClusterSecretStore",
+             "metadata": {"name": "oci-vault", "labels": labels(profile)},
+             "spec": {"provider": {"oracle": {
+                 # Instance principal: the hub's infra/terraform/oci lets the worker nodes' dynamic group read the
+                 # vault. Moving to workload identity (only the operator's service account) needs a hub Terraform change.
+                 "vault": vault, "region": region, "principalType": "InstancePrincipal"}}}}
+
+    def argocd_secret(name, kind, data, keys):
+        return {"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecret",
+                "metadata": {"name": name, "namespace": "argocd", "labels": labels(profile)},
+                "spec": {"refreshInterval": "1h",
+                         "secretStoreRef": {"kind": "ClusterSecretStore", "name": "oci-vault"},
+                         "target": {"name": name, "template": {
+                             "metadata": {"labels": {"argocd.argoproj.io/secret-type": kind}}, "data": data}},
+                         "data": [{"secretKey": k, "remoteRef": {"key": v}} for k, v in keys.items()]}}
+
+    docs = [store, argocd_secret("sbp-git-credentials", "repo-creds",
+                                 {"type": "git", "url": owner, "username": "sbp-ds", "password": "{{ .token }}"},
+                                 {"token": "sbp-git-read-token"})]
+    charts = settings["charts"]
+    if charts["oci"]:
+        docs.append(argocd_secret("sbp-chart-credentials", "repository",
+                                  {"type": "helm", "name": "sbp-charts", "url": charts["url"], "enableOCI": "true",
+                                   "username": "{{ .username }}", "password": "{{ .password }}"},
+                                  {"username": "sbp-registry-username", "password": "sbp-registry-token"}))
+    return docs
+
+
+def render_all(docs):
+    return HEADER + "---\n".join(yaml.safe_dump(d, sort_keys=False, default_flow_style=False) for d in docs)
+
+
 def render(values):
     return HEADER + yaml.safe_dump(values, sort_keys=True, default_flow_style=False)
 
@@ -207,7 +361,9 @@ def plan(repo, hub_values_demo):
     repo = pathlib.Path(repo)
     profile = load(repo / "bank-profile.yaml")
     validate_profile(profile)
-    out, notes, releases = {}, [], {}
+    settings = load(repo / "sbp-ds.yaml")
+    validate_settings(settings)
+    out, notes, releases, deployed = {}, [], {}, []
     env_root = repo / "environments"
     need(env_root.is_dir(), str(env_root), "missing")
     for d in sorted(p for p in env_root.iterdir() if p.is_dir()):
@@ -230,11 +386,25 @@ def plan(repo, hub_values_demo):
         gen = d / "generated"
         out[gen / "sbp-ih-values.yaml"] = render(ih_values(profile, env, rel, hub_values_demo))
         out[gen / "sbp-o11y-values.yaml"] = render(o11y_values(profile, env))
+        out[repo / "argocd" / "generated" / f"app-{d.name}-sbp-ih.yaml"] = render_all(
+            [argocd_application(profile, settings, env, rel)])
+        deployed.append(env)
         if "sbp-qa" in (rel.get("products") or {}):
             notes.append(f"{d.name}: sbp-qa version recorded; deployed once the QA team provides its chart")
     if "prod" in releases and "dr" in releases:
         need(releases["prod"] == releases["dr"], "environments/dr/release.yaml",
              "production and DR must hold the same release, so failover never lands on an older version")
+    namespaces = [env_namespace(e) for e in deployed]
+    need(len(set(namespaces)) == len(namespaces), "environments/*/env.yaml",
+         "two environments in one cluster need different namespaces")
+    out[repo / "argocd" / "generated" / "projects.yaml"] = render_all(argocd_projects(profile, settings, deployed))
+    out[repo / "argocd" / "generated" / "root.yaml"] = render_all([argocd_root(profile, settings)])
+    oci = [e for e in deployed if e["cloud"] == "oci"]
+    if oci:
+        out[repo / "argocd" / "bootstrap" / "oci.yaml"] = render_all(oci_bootstrap(profile, settings, oci))
+    others = sorted({e["cloud"] for e in deployed} - {"oci"})
+    if others:
+        notes.append(f"bootstrap for {', '.join(others)} comes in step 8; values and Applications are generated")
     return out, notes
 
 
@@ -256,6 +426,16 @@ def main(argv=None):
         print(f"error: {e}", file=sys.stderr)
         return 2
     stale = []
+    repo = pathlib.Path(a.repo)
+    produced = {p.resolve() for p in out}
+    for folder in [repo / "argocd" / "generated", repo / "argocd" / "bootstrap", *repo.glob("environments/*/generated")]:
+        for f in sorted(folder.glob("*.yaml")) if folder.is_dir() else []:
+            if f.resolve() not in produced:
+                if a.check:
+                    stale.append(f"{f} (no longer generated: delete it)")
+                else:
+                    f.unlink()
+                    print(f"removed {f}")
     for path, text in out.items():
         current = path.read_text() if path.exists() else None
         if current == text:

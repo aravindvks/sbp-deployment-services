@@ -15,6 +15,13 @@ and says why.
 | `partners` | Vendor per role | core `finastra-essence`, kyc `atfinity`; cards `thredd` with a card module; credit `to-be-chosen` with creditcards |
 | `o11y.backend` | SBP-O11y backend | `open-source` (default) or `cloud-native` (OCI APM on OCI, Google Managed Prometheus on Google Cloud) |
 
+## sbp-ds.yaml (kind: DeploymentSettings)
+
+| Field | Meaning | Rules |
+| --- | --- | --- |
+| `envRepo.url`, `revision`, `path` | This repository, the branch Argo CD follows, and where the bank's files sit in it | https; path relative |
+| `charts.url`, `charts.oci` | The registry holding the hub's packaged chart | OCI registry without a scheme (`oci: true`), or an http(s) Helm repository |
+
 ## environments/&lt;env&gt;/env.yaml (kind: Environment)
 
 | Field | Meaning | Rules |
@@ -27,11 +34,12 @@ and says why.
 | `registry` | Image registry | from `terraform output` |
 | `secrets.vaultId` | OCI Vault OCID | required on OCI; the secrets stay in the vault |
 | `config` | Non-secret addresses for the hub's ConfigMap | no key that looks like a credential; not the keys SBP-DS derives |
+| `namespace` | Kubernetes namespace | default `pbp-<env>`; different per environment |
 | `approvers`, `changeWindows` | Production gates | two or more approvers for production and DR; windows used from step 4 |
 
 ## environments/&lt;env&gt;/release.yaml (kind: Release)
 
-`products.sbp-ih.commit` is the SHA the images were built from (their tag). `builtFor` records the market and
+`release` is the hub chart's version (like `2026.12.1`, no leading zeros). `products.sbp-ih.commit` is the SHA the images were built from (their tag). `builtFor` records the market and
 modules of that build and must equal the profile's: a build carries exactly one market's rules. Production and DR
 must hold identical release files. `sbp-o11y` is recorded (it ships in the hub chart today); `sbp-qa` is recorded
 and deployed once the QA team provides its chart.
