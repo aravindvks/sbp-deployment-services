@@ -16,6 +16,7 @@ for src, name in [("deploy/helm/pbp/values.yaml", "values.yaml"),
                   ("deploy/helm/pbp/values-demo.yaml", "values-demo.yaml"),
                   ("deploy/helm/pbp/values-aws.yaml", "values-aws.yaml"),
                   ("deploy/helm/pbp/values-azure.yaml", "values-azure.yaml"),
+                  ("deploy/helm/pbp/values-gcp.yaml", "values-gcp.yaml"),
                   (".github/workflows/build.yml", "build.yml")]:
     shutil.copyfile(hub / src, dest / name)
 sha = subprocess.check_output(["git", "-C", str(hub), "rev-parse", "HEAD"], text=True).strip()

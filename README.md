@@ -12,7 +12,7 @@ Design: *SBP Deployment Services (SBP-DS) – Design v0.1*.
 | --- | --- | --- |
 | 1 | Environments repository template; generator from bank profile to Helm values for SBP-IH and SBP-O11y | Done |
 | 2 | Argo CD for each bank (generated Applications, projects, root), chart packaging, bootstrap for OCI | Done |
-| 8 (AWS, Azure) | Each cloud's chart settings and first-time setup; Argo CD per cluster | Done; Google Cloud later in step 8 |
+| 8 | AWS, Azure and Google Cloud: each cloud's chart settings and first-time setup; Argo CD per cluster | Done (Google Cloud needs hub PR #47) |
 | 3–7, 9, 10 | CLI, control plane, web console, Terraform runner, progressive rollout, SBP-QA, DR drills | Not started |
 
 ## What step 1 gives
@@ -28,7 +28,7 @@ Design: *SBP Deployment Services (SBP-DS) – Design v0.1*.
 
 ```bash
 pip install pyyaml
-python3 -m unittest discover -s tests -v                            # 55 tests
+python3 -m unittest discover -s tests -v                            # 58 tests
 python3 generator/generate.py template/sbp-env-template              # write generated/
 python3 generator/generate.py template/sbp-env-template --check      # CI: fail if out of date
 SBP_IH_REPO=../sutherland-banking-platform python3 -m unittest discover -s tests   # against the hub itself
@@ -53,14 +53,15 @@ SBP_IH_REPO=../sutherland-banking-platform python3 -m unittest discover -s tests
   hand is put back. Pod health is not checked: the hub's images and its database, Kafka and Temporal are not in
   kind (the hub's own CI runs those).
 
-## What step 8 adds (AWS and Azure)
+## What step 8 adds (AWS, Azure, Google Cloud)
 
 - **Argo CD per cluster** (`argocd/clusters/<cluster>/`): the hub's Terraform builds one cluster per environment, so
   each cluster's Argo CD deploys only its own environments. On OCI, environments may share a cluster.
 - **Each cloud's chart settings** in `env.yaml`, required and checked: on AWS the web host, certificates, WAF and the
   card processor's ranges; on Azure the private IPs, tenant, the operator's identity and the Key Vault.
-- **Bootstrap on AWS and Azure**: the vault store through EKS Pod Identity or AKS workload identity, and chart
-  registry tokens minted by the operator (ECR, ACR), so no registry key is stored anywhere. Needs hub PR #46.
+- **Bootstrap on AWS, Azure and Google Cloud**: the vault store through EKS Pod Identity, AKS workload identity or
+  GKE Workload Identity, and chart registry tokens minted by the operator (ECR, ACR, Artifact Registry), so no
+  registry key is stored anywhere. Needs hub PRs #46 and #47.
 - [docs/clouds.md](docs/clouds.md): the steps and prerequisites per cloud.
 
 ## What the generator refuses

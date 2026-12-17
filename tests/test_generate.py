@@ -52,6 +52,12 @@ AZURE = {"webPrivateIp": "10.40.15.10", "ehiPrivateIp": "10.40.15.11",
          "keyVaultUri": "https://pbpdevabc123.vault.azure.net/"}
 
 
+GCP = {"webHost": "bank-dev.example.co.uk", "ehiHost": "ehi-dev.example.co.uk", "staticIpName": "pbp-dev-web",
+       "certificateName": "pbp-dev-web", "securityPolicy": "pbp-dev-edge", "sslPolicy": "pbp-dev-tls",
+       "projectId": "sbp-bank-dev", "clusterName": "pbp-dev",
+       "externalSecretsServiceAccount": "pbp-dev-ext-secrets@sbp-bank-dev.iam.gserviceaccount.com"}
+
+
 def cloud_env(cloud, name="dev", **over):
     """A valid environment on any cloud: its own cluster, the cloud's own settings."""
     e = env(name)
@@ -65,7 +71,7 @@ def cloud_env(cloud, name="dev", **over):
         e.update(region="uksouth", registry="pbpdevabc123.azurecr.io/pbp", azure=dict(AZURE))
         e.pop("secrets")
     if cloud == "gcp":
-        e.update(region="europe-west2", registry="europe-west2-docker.pkg.dev/p/pbp")
+        e.update(region="europe-west2", registry="europe-west2-docker.pkg.dev/sbp-bank-dev/pbp", gcp=dict(GCP))
         e.pop("secrets")
     e.update(over)
     return e
@@ -199,8 +205,8 @@ class ArgoCD(unittest.TestCase):
         self.assertRefusedPlan("share one OCI Vault", {"dev": (env(), release()), "demo": (other, release())})
 
     def test_one_cloud_per_cluster(self):
-        self.assertRefusedPlan("one cloud", {"dev": (env(), release()),
-                                             "demo": (cloud_env("gcp", "demo", cluster="nonprod"), release())})
+        self.assertRefusedPlan("one cloud", {"dev": (env(cluster="demo"), release()),
+                                             "demo": (cloud_env("gcp", "demo"), release())})
 
     def test_namespaces_must_differ(self):
         self.assertRefusedPlan("different namespaces", {"dev": (env(namespace="pbp"), release()),
@@ -352,12 +358,46 @@ class Clouds(unittest.TestCase):
         app = files["argocd/clusters/dev/apps/app-dev-sbp-ih.yaml"][0]
         self.assertEqual(app["spec"]["sources"][0]["repoURL"], e["charts"]["url"])
 
-    def test_gcp_generates_applications_and_waits_for_its_bootstrap(self):
-        files, notes = self.plan(cloud_env("gcp"))
-        self.assertIn("argocd/clusters/dev/apps/app-dev-sbp-ih.yaml", files)
-        self.assertNotIn("argocd/clusters/dev/bootstrap.yaml", files)
-        self.assertTrue(any("gcp comes later" in n for n in notes))
+    # ---- Google Cloud
+    def test_gcp_values_carry_the_chart_settings_only(self):
+        files, _ = self.plan(cloud_env("gcp"))
+        ih = files["environments/dev/generated/sbp-ih-values.yaml"][0]
+        self.assertEqual(set(ih["gcp"]), {"webHost", "ehiHost", "staticIpName", "certificateName", "securityPolicy",
+                                          "sslPolicy"})
+        self.assertEqual(ih["externalSecrets"]["secretStore"], "gcp-secret-manager")
+        self.assertNotIn("ehiLoadBalancer", ih)
 
+    def test_gcp_bootstrap_uses_workload_identity_and_registry_tokens(self):
+        files, _ = self.plan(cloud_env("gcp"), charts={"url": "europe-west2-docker.pkg.dev/sbp-bank-dev/sbp-charts",
+                                                       "oci": True})
+        store, git, gen, chart = files["argocd/clusters/dev/bootstrap.yaml"]
+        sm = store["spec"]["provider"]["gcpsm"]
+        self.assertEqual(sm["projectID"], "sbp-bank-dev")
+        wi = sm["auth"]["workloadIdentity"]
+        self.assertEqual((wi["clusterLocation"], wi["clusterName"], wi["clusterProjectID"]),
+                         ("europe-west2", "pbp-dev", "sbp-bank-dev"))
+        self.assertEqual(git["spec"]["data"][0]["remoteRef"]["key"], "pbp-dev-sbp-git-read-token")
+        self.assertEqual((gen["kind"], gen["spec"]["projectID"]), ("GCRAccessToken", "sbp-bank-dev"))
+        self.assertEqual(chart["spec"]["dataFrom"][0]["sourceRef"]["generatorRef"]["name"], "sbp-gar-token")
+        values = files["argocd/clusters/dev/external-secrets-values.yaml"][0]
+        self.assertEqual(values["serviceAccount"]["annotations"]["iam.gke.io/gcp-service-account"],
+                         GCP["externalSecretsServiceAccount"])
+
+    def test_gcp_settings_are_required_and_checked(self):
+        for key, bad, fragment in [("webHost", "x", "host name"), ("ehiHost", None, "card entry"),
+                                   ("securityPolicy", "Bad_Name", "security_policy_name"),
+                                   ("projectId", "1abc", "project ID"),
+                                   ("externalSecretsServiceAccount", "eso@example.com", "service account")]:
+            e = cloud_env("gcp")
+            if bad is None:
+                del e["gcp"][key]
+            else:
+                e["gcp"][key] = bad
+            with self.subTest(key=key):
+                self.refused(fragment, e)
+
+    def test_gcp_refuses_source_ranges(self):
+        self.refused("Cloud Armor", cloud_env("gcp", ehiSourceRanges=["203.0.113.0/24"]))
 
 class ParityWithHubCI(unittest.TestCase):
     def test_five_test_banks_get_the_modules_ci_deploys(self):
@@ -390,7 +430,7 @@ class ParityWithHubCI(unittest.TestCase):
                 self.assertTrue(any("upcoming" in n for n in notes))
 
     def test_every_key_set_exists_in_the_hub_chart(self):
-        for cloud in ("oci", "aws", "azure"):
+        for cloud in ("oci", "aws", "azure", "gcp"):
             hub = yaml.safe_load(HUB_VALUES.read_text())
             if cloud != "oci":
                 merge(hub, yaml.safe_load((HUB_VALUES.parent / f"values-{cloud}.yaml").read_text()))
