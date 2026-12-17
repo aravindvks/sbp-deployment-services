@@ -4,9 +4,9 @@ kind: Release
 release: "2026.12.1"
 products:
   sbp-ih:
-    commit: 7f1328ad592d81f315bef78612fbca08e2d8114a    # images are tagged with this SHA; the chart is packaged from it
+    commit: 79c4b190843406c33967725dffeb378a0dbf1e4d    # images are tagged with this SHA; the chart is packaged from it
     builtFor:                                         # what the images were built with; must match the profile
       market: uk
       modules: [onboarding, payments, compliance, cards, creditcards, recon]
   sbp-o11y:
-    commit: 7f1328ad592d81f315bef78612fbca08e2d8114a    # O11y lives in the hub chart today
+    commit: 79c4b190843406c33967725dffeb378a0dbf1e4d    # O11y lives in the hub chart today
