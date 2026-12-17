@@ -14,7 +14,7 @@ metadata:
     sbp.sutherland/release: 2026.12.1
     sbp.sutherland/sbp-ih-commit: 79c4b190843406c33967725dffeb378a0dbf1e4d
 spec:
-  project: sbp-sample-bank-uk
+  project: sbp-sample-bank-uk-nonprod
   destination:
     server: https://kubernetes.default.svc
     namespace: pbp-demo

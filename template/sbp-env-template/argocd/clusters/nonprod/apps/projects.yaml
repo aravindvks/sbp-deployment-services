@@ -3,14 +3,14 @@
 apiVersion: argoproj.io/v1alpha1
 kind: AppProject
 metadata:
-  name: sbp-sample-bank-uk
+  name: sbp-sample-bank-uk-nonprod
   namespace: argocd
   labels:
     app.kubernetes.io/part-of: sbp
     sbp.sutherland/bank: sample-bank-uk
 spec:
-  description: 'SBP for Sample Bank UK: the hub chart, from this bank''s repositories
-    only'
+  description: 'SBP for Sample Bank UK, cluster nonprod: the hub chart, from this
+    bank''s repositories only'
   sourceRepos:
   - https://github.com/aravindvks/sbp-env-sample-bank-uk
   - uk-london-1.ocir.io/NAMESPACE/sbp-charts
@@ -28,14 +28,14 @@ spec:
 apiVersion: argoproj.io/v1alpha1
 kind: AppProject
 metadata:
-  name: sbp-sample-bank-uk-root
+  name: sbp-sample-bank-uk-nonprod-root
   namespace: argocd
   labels:
     app.kubernetes.io/part-of: sbp
     sbp.sutherland/bank: sample-bank-uk
 spec:
-  description: 'SBP for Sample Bank UK: Argo CD''s own objects for this bank, from
-    its environments repository'
+  description: 'SBP for Sample Bank UK, cluster nonprod: Argo CD''s own objects, from
+    the environments repository'
   sourceRepos:
   - https://github.com/aravindvks/sbp-env-sample-bank-uk
   destinations:

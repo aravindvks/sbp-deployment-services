@@ -9,7 +9,7 @@ pull request, so this repository's history is the bank's deployment history. Sec
 | `environments/<env>/env.yaml` | Delivery, with addresses from `terraform output` |
 | `environments/<env>/release.yaml` | SBP-DS, in promotion pull requests |
 | `sbp-ds.yaml` | Delivery, once per bank: where this repository and the chart registry are |
-| `environments/<env>/generated/`, `argocd/generated/`, `argocd/bootstrap/` | SBP-DS's generator; do not edit |
+| `environments/<env>/generated/`, `argocd/clusters/` | SBP-DS's generator; do not edit |
 
 Start a bank: copy this template to `sbp-env-<bank>`, edit `bank-profile.yaml`, `sbp-ds.yaml` and each `env.yaml`, then run
 `python3 <sbp-deployment-services>/generator/generate.py .` and commit `generated/`.

@@ -41,7 +41,7 @@ spec:
   data:
   - secretKey: token
     remoteRef:
-      key: sbp-git-read-token
+      key: pbp-nonprod-sbp-git-read-token
 ---
 apiVersion: external-secrets.io/v1
 kind: ExternalSecret
@@ -72,7 +72,7 @@ spec:
   data:
   - secretKey: username
     remoteRef:
-      key: sbp-registry-username
+      key: pbp-nonprod-sbp-registry-username
   - secretKey: password
     remoteRef:
-      key: sbp-registry-token
+      key: pbp-nonprod-sbp-registry-token

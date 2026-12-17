@@ -42,6 +42,35 @@ def env(name="dev", **over):
     return e
 
 
+AWS = {"webHost": "bank-dev.example.co.uk",
+       "webCertificateArn": "arn:aws:acm:eu-west-2:111122223333:certificate/web",
+       "ehiCertificateArn": "arn:aws:acm:eu-west-2:111122223333:certificate/ehi",
+       "wafAclArn": "arn:aws:wafv2:eu-west-2:111122223333:regional/webacl/pbp-dev-web/abc"}
+AZURE = {"webPrivateIp": "10.40.15.10", "ehiPrivateIp": "10.40.15.11",
+         "tenantId": "11111111-2222-3333-4444-555555555555",
+         "externalSecretsClientId": "66666666-7777-8888-9999-000000000000",
+         "keyVaultUri": "https://pbpdevabc123.vault.azure.net/"}
+
+
+def cloud_env(cloud, name="dev", **over):
+    """A valid environment on any cloud: its own cluster, the cloud's own settings."""
+    e = env(name)
+    e.pop("cluster", None)
+    e["cloud"] = cloud
+    if cloud == "aws":
+        e.update(region="eu-west-2", registry="111122223333.dkr.ecr.eu-west-2.amazonaws.com/pbp", aws=dict(AWS),
+                 ehiSourceRanges=["203.0.113.0/24"])
+        e.pop("secrets")
+    if cloud == "azure":
+        e.update(region="uksouth", registry="pbpdevabc123.azurecr.io/pbp", azure=dict(AZURE))
+        e.pop("secrets")
+    if cloud == "gcp":
+        e.update(region="europe-west2", registry="europe-west2-docker.pkg.dev/p/pbp")
+        e.pop("secrets")
+    e.update(over)
+    return e
+
+
 def release(market="uk", modules=None):
     r = yaml.safe_load((TEMPLATE / "environments/dev/release.yaml").read_text())
     r["products"]["sbp-ih"]["builtFor"] = {"market": market, "modules": modules or g.MODULES}
@@ -82,6 +111,9 @@ class Repo:
         shutil.rmtree(self.dir)
 
 
+NONPROD = "argocd/clusters/nonprod"
+
+
 class ArgoCD(unittest.TestCase):
     def files(self, prof=None, envs=None, **settings):
         with Repo(prof, envs) as repo:
@@ -89,11 +121,15 @@ class ArgoCD(unittest.TestCase):
                 repo.settings(**settings)
             return repo.plan(everything=True)
 
+    def two(self):
+        return {"dev": (env(), release()), "demo": (env("demo"), release())}
+
     def test_one_application_per_environment_from_the_packaged_chart(self):
-        files, _ = self.files(envs={"dev": (env(), release()), "demo": (env("demo"), release())})
+        files, _ = self.files(envs=self.two())
         for name in ("dev", "demo"):
-            app = files[f"argocd/generated/app-{name}-sbp-ih.yaml"][0]
+            app = files[f"{NONPROD}/apps/app-{name}-sbp-ih.yaml"][0]
             self.assertEqual(app["metadata"]["name"], f"sample-bank-uk-{name}-sbp-ih")
+            self.assertEqual(app["spec"]["project"], "sbp-sample-bank-uk-nonprod")
             chart, envsrc = app["spec"]["sources"]
             self.assertEqual((chart["chart"], chart["targetRevision"]), ("pbp", "2026.12.1"))
             self.assertEqual(chart["helm"]["releaseName"], f"pbp-{name}")
@@ -104,64 +140,71 @@ class ArgoCD(unittest.TestCase):
             self.assertEqual(app["spec"]["destination"]["namespace"], f"pbp-{name}")
             self.assertEqual(app["spec"]["syncPolicy"]["automated"], {"prune": True, "selfHeal": True})
 
+    def test_each_environment_its_own_cluster_by_default(self):
+        files, _ = self.files(envs={"dev": (cloud_env("oci"), release()), "demo": (cloud_env("oci", "demo"), release())})
+        self.assertIn("argocd/clusters/dev/apps/app-dev-sbp-ih.yaml", files)
+        self.assertIn("argocd/clusters/demo/apps/app-demo-sbp-ih.yaml", files)
+        self.assertNotIn("argocd/clusters/dev/apps/app-demo-sbp-ih.yaml", files)   # a cluster deploys only its own
+        self.assertEqual(files["argocd/clusters/demo/apps/root.yaml"][0]["spec"]["source"]["path"],
+                         "argocd/clusters/demo/apps")
+
     def test_other_clouds_add_the_chart_values_file_first(self):
-        files, notes = self.files(envs={"dev": (env(cloud="aws"), release())})
-        vf = files["argocd/generated/app-dev-sbp-ih.yaml"][0]["spec"]["sources"][0]["helm"]["valueFiles"]
+        files, _ = self.files(envs={"dev": (cloud_env("aws"), release())})
+        vf = files["argocd/clusters/dev/apps/app-dev-sbp-ih.yaml"][0]["spec"]["sources"][0]["helm"]["valueFiles"]
         self.assertEqual(vf[0], "values-aws.yaml")
-        self.assertNotIn("argocd/bootstrap/oci.yaml", files)
-        self.assertTrue(any("step 8" in n for n in notes))
 
     def test_env_repo_path_prefixes_value_files_and_root(self):
         files, _ = self.files(envRepo={"url": "https://github.com/o/r", "revision": "main", "path": "banks/x"})
-        app = files["argocd/generated/app-dev-sbp-ih.yaml"][0]
+        app = files[f"{NONPROD}/apps/app-dev-sbp-ih.yaml"][0]
         self.assertTrue(app["spec"]["sources"][0]["helm"]["valueFiles"][0].startswith("$env/banks/x/environments/"))
-        self.assertEqual(files["argocd/generated/root.yaml"][0]["spec"]["source"]["path"], "banks/x/argocd/generated")
+        self.assertEqual(files[f"{NONPROD}/apps/root.yaml"][0]["spec"]["source"]["path"],
+                         "banks/x/argocd/clusters/nonprod/apps")
 
     def test_projects_allow_only_this_banks_sources_and_namespaces(self):
-        files, _ = self.files(envs={"dev": (env(), release()), "demo": (env("demo"), release())})
-        bank, root = files["argocd/generated/projects.yaml"]
+        files, _ = self.files(envs=self.two())
+        bank, root = files[f"{NONPROD}/apps/projects.yaml"]
         self.assertEqual(sorted(d["namespace"] for d in bank["spec"]["destinations"]), ["pbp-demo", "pbp-dev"])
         self.assertEqual(len(bank["spec"]["sourceRepos"]), 2)
         self.assertEqual(bank["spec"]["clusterResourceWhitelist"], [{"group": "", "kind": "Namespace"}])
         self.assertEqual(root["spec"]["destinations"], [{"server": g.IN_CLUSTER, "namespace": "argocd"}])
         self.assertEqual({k["kind"] for k in root["spec"]["namespaceResourceWhitelist"]}, {"Application", "AppProject"})
 
-    def test_root_application_manages_the_generated_folder(self):
+    def test_root_application_manages_its_clusters_folder(self):
         files, _ = self.files()
-        root = files["argocd/generated/root.yaml"][0]
-        self.assertEqual(root["spec"]["project"], "sbp-sample-bank-uk-root")
-        self.assertEqual(root["spec"]["source"]["path"], "argocd/generated")
+        root = files[f"{NONPROD}/apps/root.yaml"][0]
+        self.assertEqual(root["metadata"]["name"], "sample-bank-uk-nonprod-root")
+        self.assertEqual(root["spec"]["project"], "sbp-sample-bank-uk-nonprod-root")
+        self.assertEqual(root["spec"]["source"]["path"], f"{NONPROD}/apps")
 
     def test_oci_bootstrap_reads_credentials_from_the_vault(self):
         files, _ = self.files()
-        store, git, chart = files["argocd/bootstrap/oci.yaml"]
+        store, git, chart = files[f"{NONPROD}/bootstrap.yaml"]
         self.assertEqual(store["kind"], "ClusterSecretStore")
+        self.assertEqual(store["metadata"]["name"], "oci-vault")
         self.assertEqual(store["spec"]["provider"]["oracle"]["principalType"], "InstancePrincipal")
         for es in (git, chart):
             self.assertEqual(es["apiVersion"], "external-secrets.io/v1")
-            self.assertTrue(all(d["remoteRef"]["key"].startswith("sbp-") for d in es["spec"]["data"]))
+            self.assertTrue(all(d["remoteRef"]["key"].startswith("pbp-nonprod-sbp-") for d in es["spec"]["data"]))
         self.assertEqual(git["spec"]["target"]["template"]["data"]["url"], "https://github.com/aravindvks")
         self.assertEqual(chart["spec"]["target"]["template"]["data"]["enableOCI"], "true")
-        text = (TEMPLATE / "argocd/bootstrap/oci.yaml").read_text()
-        self.assertNotIn("ghp_", text)                       # no token ever written
+        self.assertNotIn("ghp_", (TEMPLATE / NONPROD / "bootstrap.yaml").read_text())   # no token ever written
 
     def test_http_chart_repository_needs_no_chart_credentials(self):
         files, _ = self.files(charts={"url": "https://charts.example.com", "oci": False})
-        self.assertEqual(len(files["argocd/bootstrap/oci.yaml"]), 2)
+        self.assertEqual(len(files[f"{NONPROD}/bootstrap.yaml"]), 2)
 
     def test_one_vault_per_cluster(self):
         other = env("demo")
         other["secrets"] = {"vaultId": "ocid1.vault.other"}
-        with Repo(envs={"dev": (env(), release()), "demo": (other, release())}) as repo:
-            with self.assertRaises(g.ProfileError) as ctx:
-                repo.plan()
-        self.assertIn("share one OCI Vault", str(ctx.exception))
+        self.assertRefusedPlan("share one OCI Vault", {"dev": (env(), release()), "demo": (other, release())})
+
+    def test_one_cloud_per_cluster(self):
+        self.assertRefusedPlan("one cloud", {"dev": (env(), release()),
+                                             "demo": (cloud_env("gcp", "demo", cluster="nonprod"), release())})
 
     def test_namespaces_must_differ(self):
-        with Repo(envs={"dev": (env(namespace="pbp"), release()), "demo": (env("demo", namespace="pbp"), release())}) as repo:
-            with self.assertRaises(g.ProfileError) as ctx:
-                repo.plan()
-        self.assertIn("different namespaces", str(ctx.exception))
+        self.assertRefusedPlan("different namespaces", {"dev": (env(namespace="pbp"), release()),
+                                                        "demo": (env("demo", namespace="pbp"), release())})
 
     def test_settings_are_checked(self):
         for bad, fragment in [({"charts": {"url": "oci://x/y", "oci": True}}, "without a scheme"),
@@ -177,19 +220,143 @@ class ArgoCD(unittest.TestCase):
     def test_release_is_a_chart_version(self):
         r = release()
         r["release"] = "2026.01.3"
-        with Repo(envs={"dev": (env(), r)}) as repo:
-            with self.assertRaises(g.ProfileError) as ctx:
-                repo.plan()
-        self.assertIn("no leading zeros", str(ctx.exception))
+        self.assertRefusedPlan("no leading zeros", {"dev": (env(), r)})
 
     def test_files_no_longer_generated_are_removed(self):
-        with Repo(envs={"dev": (env(), release()), "demo": (env("demo"), release())}) as repo:
+        with Repo(envs=self.two()) as repo:
             self.assertEqual(g.main([str(repo.dir)]), 0)
             shutil.rmtree(repo.dir / "environments" / "demo")
             self.assertEqual(g.main([str(repo.dir), "--check"]), 1)      # app-demo is stale
             self.assertEqual(g.main([str(repo.dir)]), 0)
-            self.assertFalse((repo.dir / "argocd/generated/app-demo-sbp-ih.yaml").exists())
+            self.assertFalse((repo.dir / NONPROD / "apps/app-demo-sbp-ih.yaml").exists())
             self.assertEqual(g.main([str(repo.dir), "--check"]), 0)
+
+    def assertRefusedPlan(self, fragment, envs, prof=None):
+        with Repo(prof, envs) as repo:
+            with self.assertRaises(g.ProfileError) as ctx:
+                repo.plan()
+        self.assertIn(fragment, str(ctx.exception))
+
+
+class Clouds(unittest.TestCase):
+    def plan(self, e, prof=None, **settings):
+        with Repo(prof, {e["environment"]: (e, release())}) as repo:
+            if settings:
+                repo.settings(**settings)
+            return repo.plan(everything=True)
+
+    def refused(self, fragment, e, prof=None):
+        with Repo(prof, {e["environment"]: (e, release())}) as repo:
+            with self.assertRaises(g.ProfileError) as ctx:
+                repo.plan()
+        self.assertIn(fragment, str(ctx.exception))
+
+    # ---- AWS
+    def test_aws_values_carry_the_chart_settings(self):
+        files, _ = self.plan(cloud_env("aws"))
+        ih = files["environments/dev/generated/sbp-ih-values.yaml"][0]
+        self.assertEqual(ih["aws"], AWS)
+        self.assertEqual(ih["ehiLoadBalancer"], {"sourceRanges": ["203.0.113.0/24"]})
+        self.assertEqual(ih["externalSecrets"]["secretStore"], "aws-secrets-manager")
+
+    def test_aws_bootstrap_uses_pod_identity_and_ecr_tokens(self):
+        files, _ = self.plan(cloud_env("aws"),
+                             charts={"url": "111122223333.dkr.ecr.eu-west-2.amazonaws.com/sbp-charts", "oci": True})
+        store, git, gen, chart = files["argocd/clusters/dev/bootstrap.yaml"]
+        self.assertEqual(store["spec"]["provider"], {"aws": {"service": "SecretsManager", "region": "eu-west-2"}})
+        self.assertEqual(git["spec"]["data"][0]["remoteRef"]["key"], "pbp-dev-sbp-git-read-token")   # pbp-<env>-*
+        self.assertEqual((gen["kind"], gen["spec"]["region"]), ("ECRAuthorizationToken", "eu-west-2"))
+        self.assertEqual(chart["spec"]["dataFrom"][0]["sourceRef"]["generatorRef"]["name"], "sbp-ecr-token")
+        self.assertNotIn("secretStoreRef", chart["spec"])
+        self.assertEqual(files["argocd/clusters/dev/external-secrets-values.yaml"][0],
+                         {"serviceAccount": {"name": "external-secrets"}})
+
+    def test_aws_settings_are_required_and_checked(self):
+        for key, bad, fragment in [("webHost", "not a host", "webHost"),
+                                   ("webCertificateArn", "arn:aws:iam::1:role/x", "ACM certificate"),
+                                   ("wafAclArn", "", "WAF web ACL"),
+                                   ("ehiCertificateArn", None, "card entry")]:
+            e = cloud_env("aws")
+            if bad is None:
+                del e["aws"][key]
+            else:
+                e["aws"][key] = bad
+            with self.subTest(key=key):
+                self.refused(fragment, e)
+
+    def test_aws_card_entry_needs_source_ranges(self):
+        e = cloud_env("aws")
+        del e["ehiSourceRanges"]
+        self.refused("ehiSourceRanges is required", e)
+
+    def test_aws_without_cards_needs_no_card_entry(self):
+        mods = ["onboarding", "payments", "compliance"]
+        prof = profile(modules=mods, partners={"core": "finastra-essence", "kyc": "atfinity"})
+        e = cloud_env("aws")
+        del e["aws"]["ehiCertificateArn"], e["ehiSourceRanges"]
+        with Repo(prof, {"dev": (e, release(modules=mods))}) as repo:
+            ih = repo.plan()[0]["environments/dev/generated/sbp-ih-values.yaml"]
+        self.assertNotIn("ehiLoadBalancer", ih)
+
+    def test_aws_one_environment_per_cluster(self):
+        self.refused("one environment", cloud_env("aws", cluster="nonprod"))
+
+    # ---- Azure
+    def test_azure_values_carry_the_private_ips_only(self):
+        files, _ = self.plan(cloud_env("azure"))
+        ih = files["environments/dev/generated/sbp-ih-values.yaml"][0]
+        self.assertEqual(ih["azure"], {"webPrivateIp": "10.40.15.10", "ehiPrivateIp": "10.40.15.11"})
+        self.assertNotIn("ehiLoadBalancer", ih)
+
+    def test_azure_bootstrap_uses_workload_identity_and_acr_tokens(self):
+        files, _ = self.plan(cloud_env("azure"), charts={"url": "pbpdevabc123.azurecr.io/sbp-charts", "oci": True})
+        store, git, gen, chart = files["argocd/clusters/dev/bootstrap.yaml"]
+        kv = store["spec"]["provider"]["azurekv"]
+        self.assertEqual((kv["authType"], kv["vaultUrl"], kv["tenantId"]),
+                         ("WorkloadIdentity", AZURE["keyVaultUri"], AZURE["tenantId"]))
+        self.assertEqual(kv["serviceAccountRef"], {"name": "external-secrets", "namespace": "external-secrets"})
+        self.assertEqual((gen["kind"], gen["spec"]["registry"]), ("ACRAccessToken", "pbpdevabc123.azurecr.io"))
+        self.assertIn("workloadIdentity", gen["spec"]["auth"])
+        values = files["argocd/clusters/dev/external-secrets-values.yaml"][0]
+        self.assertEqual(values["serviceAccount"]["annotations"]["azure.workload.identity/client-id"],
+                         AZURE["externalSecretsClientId"])
+        self.assertEqual(values["podLabels"], {"azure.workload.identity/use": "true"})
+
+    def test_azure_settings_are_required_and_checked(self):
+        for key, bad, fragment in [("webPrivateIp", "10.40.15", "IPv4"), ("tenantId", "abc", "GUID"),
+                                   ("externalSecretsClientId", None, "GUID"),
+                                   ("keyVaultUri", "https://example.com/", "vault.azure.net")]:
+            e = cloud_env("azure")
+            if bad is None:
+                del e["azure"][key]
+            else:
+                e["azure"][key] = bad
+            with self.subTest(key=key):
+                self.refused(fragment, e)
+
+    def test_azure_refuses_source_ranges(self):
+        self.refused("Application Gateway", cloud_env("azure", ehiSourceRanges=["203.0.113.0/24"]))
+
+    def test_a_cloud_block_on_the_wrong_cloud(self):
+        self.refused("an 'aws' block", cloud_env("azure", aws=dict(AWS)))
+
+    # ---- every cloud
+    def test_addresses_are_required(self):
+        e = cloud_env("aws")
+        del e["config"]["DB_HOST"]
+        self.refused("DB_HOST", e)
+
+    def test_chart_registry_per_environment(self):
+        e = cloud_env("aws", charts={"url": "111122223333.dkr.ecr.eu-west-2.amazonaws.com/sbp-charts", "oci": True})
+        files, _ = self.plan(e)
+        app = files["argocd/clusters/dev/apps/app-dev-sbp-ih.yaml"][0]
+        self.assertEqual(app["spec"]["sources"][0]["repoURL"], e["charts"]["url"])
+
+    def test_gcp_generates_applications_and_waits_for_its_bootstrap(self):
+        files, notes = self.plan(cloud_env("gcp"))
+        self.assertIn("argocd/clusters/dev/apps/app-dev-sbp-ih.yaml", files)
+        self.assertNotIn("argocd/clusters/dev/bootstrap.yaml", files)
+        self.assertTrue(any("gcp comes later" in n for n in notes))
 
 
 class ParityWithHubCI(unittest.TestCase):
@@ -223,14 +390,17 @@ class ParityWithHubCI(unittest.TestCase):
                 self.assertTrue(any("upcoming" in n for n in notes))
 
     def test_every_key_set_exists_in_the_hub_chart(self):
-        hub = yaml.safe_load(HUB_VALUES.read_text())
-        with Repo() as repo:
-            for path, values in repo.plan()[0].items():
-                for key, sub in walk(values):
-                    if key[0] == "config" and len(key) == 2:
-                        continue                      # free-form ConfigMap entries
-                    with self.subTest(file=path, key=".".join(key)):
-                        self.assertTrue(has(hub, key), f"{'.'.join(key)} is not in the hub chart's values.yaml")
+        for cloud in ("oci", "aws", "azure"):
+            hub = yaml.safe_load(HUB_VALUES.read_text())
+            if cloud != "oci":
+                merge(hub, yaml.safe_load((HUB_VALUES.parent / f"values-{cloud}.yaml").read_text()))
+            with Repo(envs={"dev": (cloud_env(cloud), release())}) as repo:
+                for path, values in repo.plan()[0].items():
+                    for key, sub in walk(values):
+                        if key[0] == "config" and len(key) == 2:
+                            continue                      # free-form ConfigMap entries
+                        with self.subTest(cloud=cloud, file=path, key=".".join(key)):
+                            self.assertTrue(has(hub, key), f"{'.'.join(key)} is not in the hub chart's values")
 
     def test_small_size_is_the_hub_demo_sizing(self):
         demo = yaml.safe_load(HUB_DEMO.read_text())["services"]
@@ -239,6 +409,14 @@ class ParityWithHubCI(unittest.TestCase):
         for name, s in demo.items():
             self.assertEqual({k: v for k, v in svc[name].items() if k != "enabled"},
                              {k: v for k, v in s.items() if k != "enabled"})
+
+
+def merge(a, b):
+    for k, v in b.items():
+        if isinstance(v, dict) and isinstance(a.get(k), dict):
+            merge(a[k], v)
+        else:
+            a[k] = v
 
 
 def walk(d, prefix=()):
@@ -267,9 +445,9 @@ class Rules(unittest.TestCase):
     def test_template_generates_dev_and_demo_and_skips_planned(self):
         out, notes = g.plan(TEMPLATE, yaml.safe_load(HUB_DEMO.read_text()))
         self.assertEqual(sorted(str(p.relative_to(TEMPLATE)) for p in out), [
-            "argocd/bootstrap/oci.yaml",
-            "argocd/generated/app-demo-sbp-ih.yaml", "argocd/generated/app-dev-sbp-ih.yaml",
-            "argocd/generated/projects.yaml", "argocd/generated/root.yaml",
+            f"{NONPROD}/apps/app-demo-sbp-ih.yaml", f"{NONPROD}/apps/app-dev-sbp-ih.yaml",
+            f"{NONPROD}/apps/projects.yaml", f"{NONPROD}/apps/root.yaml",
+            f"{NONPROD}/bootstrap.yaml", f"{NONPROD}/external-secrets-values.yaml",
             "environments/demo/generated/sbp-ih-values.yaml", "environments/demo/generated/sbp-o11y-values.yaml",
             "environments/dev/generated/sbp-ih-values.yaml", "environments/dev/generated/sbp-o11y-values.yaml"])
         self.assertIn("prod: planned, nothing generated", notes)
@@ -339,7 +517,7 @@ class Rules(unittest.TestCase):
 
     def test_each_cloud_secret_store(self):
         for cloud, store in g.SECRET_STORES.items():
-            e = env(cloud=cloud)
+            e = cloud_env(cloud)
             with self.subTest(cloud=cloud), Repo(envs={"dev": (e, release())}) as repo:
                 ih = repo.plan()[0]["environments/dev/generated/sbp-ih-values.yaml"]
                 self.assertEqual(ih["externalSecrets"]["secretStore"], store)
@@ -353,7 +531,7 @@ class Rules(unittest.TestCase):
     def test_cloud_native_o11y(self):
         for cloud, apm, gmp in [("oci", True, False), ("gcp", False, True), ("aws", False, False)]:
             with self.subTest(cloud=cloud), Repo(profile(o11y={"backend": "cloud-native"}),
-                                                  {"dev": (env(cloud=cloud), release())}) as repo:
+                                                  {"dev": (cloud_env(cloud), release())}) as repo:
                 o = repo.plan()[0]["environments/dev/generated/sbp-o11y-values.yaml"]["observability"]
                 self.assertEqual((o["ociApm"]["enabled"], o["googleManagedPrometheus"]["enabled"]), (apm, gmp))
 
