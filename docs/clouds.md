@@ -18,6 +18,8 @@ AWS, Azure and Google Cloud each environment is its own cluster. On OCI, environ
 1. **Infrastructure.** In the hub repository, `infra/terraform/<cloud>`: `terraform plan`, review the plan and its
    cost, a named approval, then `apply`. Then the cloud runbook's manual items (`docs/runbooks/0x-<cloud>.md`,
    last section).
+   On AWS, the hub's Terraform also sets cluster access (`cluster_admin_arns`), the Load Balancer Controller's role and,
+   with `route53_zone_id`, the ACM certificates (hub PR #48).
 2. **Secrets in the vault.** The hub's service secrets (common runbook, section 5) and, for Argo CD,
    `pbp-<cluster>-sbp-git-read-token`: a read-only token on the bank's repositories. On OCI only, also
    `pbp-<cluster>-sbp-registry-username` and `-token` for the chart registry.
@@ -29,14 +31,41 @@ AWS, Azure and Google Cloud each environment is its own cluster. On OCI, environ
    `python3 <sbp-deployment-services>/generator/generate.py .` and commit.
 5. **Bootstrap.** `bootstrap/bootstrap.sh --env-repo <checkout> --cluster <name> --context <kube context>`. It
    prints the cloud's prerequisites and asks for the context name before it changes anything.
-6. **Check.** `kubectl -n argocd get applications,externalsecrets`: the environment's Application is Synced and
-   Healthy, the ExternalSecrets are synced. Then the hub's checks: runbook section 8, the smoke test and
+6. **Check.** `kubectl -n argocd get applications,externalsecrets`: the add-on Applications (database setup,
+   Temporal, the observability stack, the Load Balancer Controller on AWS) and then the environment's Application are
+   Synced and Healthy, the ExternalSecrets are synced. No add-on is installed by hand. Then the hub's checks: runbook section 8, the smoke test and
    `scripts/demo-trace-payment.sh`.
+
+## OCI (`cloud: oci`)
+
+Before the bootstrap: the Streaming user, its group and auth token (Terraform does not create users); an OCIR
+repository `sbp-charts/pbp` for the chart; in OCI Vault, besides the hub's secrets: `pbp-<cluster>-sbp-git-read-token`,
+`pbp-<cluster>-sbp-registry-username` (`<namespace>/<user>`) and `pbp-<cluster>-sbp-registry-token` (an auth token),
+and with a card module `pbp-<env>-ehi-tls-crt` and `pbp-<env>-ehi-tls-key`. SBP-DS turns these into Argo CD's
+credentials, the `ocir` image pull secret and the `ehi-tls` certificate in each environment's namespace.
+
+```yaml
+cloud: oci
+region: uk-london-1
+registry: uk-london-1.ocir.io/NAMESPACE/pbp                       # terraform output registry
+charts: {url: uk-london-1.ocir.io/NAMESPACE/sbp-charts, oci: true}
+secrets:
+  vaultId: ocid1.vault.oc1...                                     # terraform output vault_id
+oci:
+  connectHarnessId: ocid1.connectharness.oc1...                   # terraform output connect_harness_id
+config:
+  DB_HOST: ...                      # terraform output postgres_endpoint
+  KAFKA_BOOTSTRAP: ...              # terraform output kafka_bootstrap
+  REDIS_HOST: ...                   # terraform output cache_endpoint
+  KEYCLOAK_JWKS: ...                # the identity domain's JWKS URL
+ehiSourceRanges: [203.0.113.0/24]   # with a card module: the card processor's ranges (the WAF from Terraform also)
+```
 
 ## AWS (`cloud: aws`)
 
-Before the bootstrap: hub PR #46 or later applied (the operator's ECR token rights and the `sbp-charts/pbp`
-repository); the AWS Load Balancer Controller (runbook 03, section 9); ACM certificates.
+Before the bootstrap: hub PRs #46 and #48 or later applied (the operator's ECR token rights, the `sbp-charts/pbp`
+repository, the Load Balancer Controller's role, cluster access and, with `route53_zone_id`, the ACM certificates). SBP-DS
+installs the controller itself.
 
 ```yaml
 cloud: aws
@@ -53,6 +82,8 @@ aws:
   webCertificateArn: arn:aws:acm:...           # the web host's certificate
   ehiCertificateArn: arn:aws:acm:...           # with a card module: the card entry's certificate
   wafAclArn: arn:aws:wafv2:...                 # terraform output waf_acl_arn
+  clusterName: pbp-dev                         # terraform output cluster_name (Load Balancer Controller)
+  vpcId: vpc-...                               # terraform output vpc_id (Load Balancer Controller)
 ehiSourceRanges: [203.0.113.0/24]              # with a card module: the card processor's egress ranges
 ```
 

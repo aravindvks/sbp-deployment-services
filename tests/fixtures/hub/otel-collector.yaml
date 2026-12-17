@@ -1,0 +1,73 @@
+# OpenTelemetry Collector (LLD section 15). Every service sends OTLP here; this is the one place that
+# decides where traces go. Locally: Tempo. On OCI: Tempo in the cluster, and OCI APM if enabled
+# (see deploy/helm/pbp/values.yaml, observability.ociApm).
+# A cloud's own monitoring service instead of (or beside) Tempo: add one file from collector/ as a second
+# --config; it replaces the exporters and adds a metrics pipeline (collector/README.md).
+receivers:
+  otlp:
+    protocols:
+      grpc: { endpoint: 0.0.0.0:4317 }
+      http: { endpoint: 0.0.0.0:4318 }
+
+processors:
+  batch: {}
+  # Belt and braces for "tokens and last 4 only": drop any attribute that could carry a full card number.
+  attributes/scrub:
+    actions:
+      - { key: card.pan, action: delete }
+      - { key: pan, action: delete }
+      - { key: card.number, action: delete }
+      - { key: cvv, action: delete }
+      - { key: cvc, action: delete }
+      - { key: http.request.header.authorization, action: delete }
+      - { key: http.request.header.cookie, action: delete }
+  # Redaction by value (SBP-O11y design, Safeguards): whatever key it arrives under, a card-number-shaped run of
+  # digits or an email address never leaves the bank's environment. A card number here is 13 to 19 digits starting
+  # 2 to 6; correlation IDs (base32), UUIDs and epoch-millisecond timestamps (starting 1) never match.
+  transform/redact:
+    error_mode: ignore
+    trace_statements:
+      - context: span
+        statements:
+          - replace_all_patterns(attributes, "value", "\\b[2-6][0-9]{12,18}\\b", "[REDACTED-PAN]")
+          - replace_all_patterns(attributes, "value", "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[REDACTED-EMAIL]")
+          - replace_pattern(name, "\\b[2-6][0-9]{12,18}\\b", "[REDACTED-PAN]")
+      - context: spanevent
+        statements:
+          - replace_all_patterns(attributes, "value", "\\b[2-6][0-9]{12,18}\\b", "[REDACTED-PAN]")
+          - replace_all_patterns(attributes, "value", "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[REDACTED-EMAIL]")
+
+  # Tail sampling (SBP-O11y design, Safeguards: cost control). The decision is taken once the whole trace has
+  # arrived, so every failed or slow trace is kept and only a share of healthy ones. For this to work services must
+  # send every trace (PBP_TRACE_SAMPLING=1.0) and all spans of a trace must reach the same collector: one collector,
+  # or a load-balancing tier in front keyed on trace ID.
+  #   PBP_TRACE_SLOW_MS      a trace at least this long counts as slow and is always kept (default 2000)
+  #   PBP_TRACE_KEEP_PERCENT share of healthy traces kept (default 100: keep everything, as locally and in CI)
+  tail_sampling:
+    decision_wait: 10s
+    num_traces: 50000
+    expected_new_traces_per_sec: 200
+    policies:
+      - name: keep-errors
+        type: status_code
+        status_code: { status_codes: [ERROR] }
+      - name: keep-slow
+        type: latency
+        latency:
+          threshold_ms: ${env:PBP_TRACE_SLOW_MS:-2000}
+      - name: keep-share-of-healthy
+        type: probabilistic
+        probabilistic:
+          sampling_percentage: ${env:PBP_TRACE_KEEP_PERCENT:-100}
+
+exporters:
+  otlp/tempo:
+    endpoint: tempo:4317
+    tls: { insecure: true }
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [attributes/scrub, transform/redact, tail_sampling, batch]
+      exporters: [otlp/tempo]
