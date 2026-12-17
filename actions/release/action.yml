@@ -1,0 +1,230 @@
+# SBP Deployment Services: release one environment of a bank.
+#
+# Runs in the bank's environments repository (its .github/workflows/release.yml), with SBP-DS checked out beside it.
+# 1. Plans the release from bank-profile.yaml and the environment's env.yaml (generator/release.py plan).
+# 2. Signs in to the environment's registry: OIDC on AWS, Azure and Google Cloud (env.yaml `ci`, from the hub's
+#    Terraform), the OCIR_USERNAME and OCIR_TOKEN secrets on OCI. No other credential is used.
+# 3. Builds and pushes only what is missing: the eleven hub images tagged with the hub commit, built for the bank's
+#    market and modules, and the hub chart packaged with its O11y files as the release version. A release version
+#    already pushed from another commit is refused.
+# 4. Writes release.yaml and the generated files (generator/release.py set). The calling workflow opens the pull request.
+#
+# It never deploys: Argo CD does, once the pull request is merged.
+name: SBP-DS release
+description: Build and push the hub release an environment needs, then write its release.yaml
+inputs:
+  sbp-ds:
+    description: Where SBP-DS is checked out
+    default: .sbp-ds
+  env-repo:
+    description: The bank's environments repository checkout
+    default: .
+  environment:
+    description: dev, demo, prod or dr
+    required: true
+  release:
+    description: The hub chart version to release, like 2026.12.2 (empty when promoting)
+    default: ''
+  commit:
+    description: The hub commit to release (empty when promoting)
+    default: ''
+  from-environment:
+    description: Promote the release another environment runs (instead of release and commit)
+    default: ''
+  hub-repository:
+    description: The hub repository
+    default: aravindvks/sutherland-banking-platform
+  hub-token:
+    description: Read access to the hub repository (needed only when something must be built)
+    default: ''
+  oci-username:
+    description: OCI only, <namespace>/<user>
+    default: ''
+  oci-token:
+    description: OCI only, the user's auth token
+    default: ''
+outputs:
+  release:
+    value: ${{ steps.plan.outputs.release }}
+  commit:
+    value: ${{ steps.plan.outputs.commit }}
+  built:
+    description: Images or chart were pushed in this run
+    value: ${{ steps.missing.outputs.any }}
+  changed:
+    description: release.yaml or generated files changed
+    value: ${{ steps.set.outputs.changed }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - shell: bash
+      run: pip install --quiet pyyaml==6.0.2
+
+    - id: plan
+      shell: bash
+      env:
+        SBP_DS: ${{ inputs.sbp-ds }}
+        ENV_REPO: ${{ inputs.env-repo }}
+        ENVIRONMENT: ${{ inputs.environment }}
+        RELEASE: ${{ inputs.release }}
+        COMMIT: ${{ inputs.commit }}
+        FROM_ENV: ${{ inputs.from-environment }}
+      run: |
+        python3 "$SBP_DS/generator/release.py" plan "$ENV_REPO" "$ENVIRONMENT" \
+          ${RELEASE:+--release "$RELEASE"} ${COMMIT:+--commit "$COMMIT"} ${FROM_ENV:+--from-env "$FROM_ENV"} --github-output
+
+    # ---------- sign in to the environment's registry ----------
+    - if: steps.plan.outputs.cloud == 'aws'
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        role-to-assume: ${{ steps.plan.outputs.awsRoleArn }}
+        aws-region: ${{ steps.plan.outputs.region }}
+    - if: steps.plan.outputs.cloud == 'azure'
+      uses: azure/login@v2
+      with:
+        client-id: ${{ steps.plan.outputs.azureClientId }}
+        tenant-id: ${{ steps.plan.outputs.azureTenantId }}
+        subscription-id: ${{ steps.plan.outputs.azureSubscriptionId }}
+    - if: steps.plan.outputs.cloud == 'gcp'
+      uses: google-github-actions/auth@v2
+      with:
+        workload_identity_provider: ${{ steps.plan.outputs.gcpWorkloadIdentityProvider }}
+        service_account: ${{ steps.plan.outputs.gcpServiceAccount }}
+    - if: steps.plan.outputs.cloud == 'gcp'
+      uses: google-github-actions/setup-gcloud@v2
+    - shell: bash
+      env:
+        CLOUD: ${{ steps.plan.outputs.cloud }}
+        REGISTRY_HOST: ${{ steps.plan.outputs.registryHost }}
+        CHARTS_HOST: ${{ steps.plan.outputs.chartsHost }}
+        OCI_USERNAME: ${{ inputs.oci-username }}
+        OCI_TOKEN: ${{ inputs.oci-token }}
+      run: |
+        set -euo pipefail
+        case "$CLOUD" in
+          aws)   user=AWS; pass=$(aws ecr get-login-password) ;;
+          azure) user=00000000-0000-0000-0000-000000000000
+                 pass=$(az acr login -n "${REGISTRY_HOST%%.*}" --expose-token --query accessToken -o tsv) ;;
+          gcp)   user=oauth2accesstoken; pass=$(gcloud auth print-access-token) ;;
+          oci)   [[ -n "$OCI_USERNAME" && -n "$OCI_TOKEN" ]] || {
+                   echo "::error::OCI: set the repository secrets OCIR_USERNAME (<namespace>/<user>) and OCIR_TOKEN"; exit 1; }
+                 user=$OCI_USERNAME; pass=$OCI_TOKEN ;;
+        esac
+        echo "::add-mask::$pass"
+        for host in $(printf '%s\n' "$REGISTRY_HOST" "$CHARTS_HOST" | sort -u); do
+          printf %s "$pass" | docker login "$host" -u "$user" --password-stdin >/dev/null
+          printf %s "$pass" | helm registry login "$host" -u "$user" --password-stdin >/dev/null
+        done
+        echo "signed in to $REGISTRY_HOST and $CHARTS_HOST"
+
+    # ---------- what is already there ----------
+    - id: missing
+      shell: bash
+      env:
+        REGISTRY: ${{ steps.plan.outputs.registry }}
+        CHARTS: ${{ steps.plan.outputs.charts }}
+        IMAGES: ${{ steps.plan.outputs.images }}
+        RELEASE: ${{ steps.plan.outputs.release }}
+        COMMIT: ${{ steps.plan.outputs.commit }}
+      run: |
+        set -euo pipefail
+        missing=""
+        for i in $IMAGES; do
+          docker manifest inspect "$REGISTRY/$i:$COMMIT" >/dev/null 2>&1 || missing="$missing $i"
+        done
+        chart=false
+        if meta=$(helm show chart "oci://$CHARTS/pbp" --version "$RELEASE" 2>/dev/null); then
+          app=$(sed -n 's/^appVersion: *//p' <<<"$meta" | tr -d '"')
+          if [[ "$app" != "$COMMIT"* ]]; then
+            echo "::error::chart pbp $RELEASE is already in $CHARTS, packaged from hub $app, not $COMMIT. A release version is never reused: choose a new one."
+            exit 1
+          fi
+        else
+          chart=true
+        fi
+        echo "images=${missing# }" >> "$GITHUB_OUTPUT"
+        echo "chart=$chart" >> "$GITHUB_OUTPUT"
+        any=false; [[ -n "$missing" || "$chart" == true ]] && any=true
+        echo "any=$any" >> "$GITHUB_OUTPUT"
+        echo "missing images: ${missing:-none}; chart missing: $chart"
+
+    # ---------- build and push only what is missing ----------
+    - if: steps.missing.outputs.any == 'true'
+      uses: actions/checkout@v5
+      with:
+        repository: ${{ inputs.hub-repository }}
+        token: ${{ inputs.hub-token || github.token }}
+        path: .sbp-ih
+        fetch-depth: 0
+    - if: steps.missing.outputs.any == 'true'
+      shell: bash
+      env:
+        COMMIT: ${{ steps.plan.outputs.commit }}
+      run: git -C .sbp-ih checkout --quiet "$COMMIT" && git -C .sbp-ih log -1 --oneline
+    - if: steps.missing.outputs.images != ''
+      uses: actions/setup-java@v5
+      with:
+        distribution: temurin
+        java-version: '21'
+    - if: steps.missing.outputs.images != ''
+      uses: gradle/actions/setup-gradle@v4
+    - if: steps.missing.outputs.images != ''
+      uses: docker/setup-buildx-action@v3
+    - if: steps.missing.outputs.images != ''
+      name: Build for the bank's market and modules, then push the missing images
+      shell: bash
+      working-directory: .sbp-ih
+      env:
+        PBP_MARKET: ${{ steps.plan.outputs.market }}
+        PBP_MODULES: ${{ steps.plan.outputs.modules }}
+        REGISTRY: ${{ steps.plan.outputs.registry }}
+        COMMIT: ${{ steps.plan.outputs.commit }}
+        MISSING: ${{ steps.missing.outputs.images }}
+        IDENTITY_URL: ${{ steps.plan.outputs.identityUrl }}
+        GRAFANA_URL: ${{ steps.plan.outputs.grafanaUrl }}
+      run: |
+        set -euo pipefail
+        ./gradlew build --no-daemon
+        for name in $MISSING; do
+          if [[ "$name" == web ]]; then
+            docker buildx build --platform linux/amd64 --push -t "$REGISTRY/web:$COMMIT" \
+              --build-arg VITE_KEYCLOAK_URL="$IDENTITY_URL" --build-arg VITE_GRAFANA_URL="$GRAFANA_URL" web
+          else
+            m=services/$name; [[ "$name" == vendor-simulator ]] && m=simulators/$name
+            docker buildx build --platform linux/amd64 --push -f infra/compose/Dockerfile \
+              --build-arg MODULE="$m" --build-arg JAR="$name.jar" -t "$REGISTRY/$name:$COMMIT" .
+          fi
+        done
+    - if: steps.missing.outputs.chart == 'true'
+      uses: azure/setup-helm@v4
+    - if: steps.missing.outputs.chart == 'true'
+      name: Package the chart with its O11y files and push it
+      shell: bash
+      env:
+        SBP_DS: ${{ inputs.sbp-ds }}
+        CHARTS: ${{ steps.plan.outputs.charts }}
+        RELEASE: ${{ steps.plan.outputs.release }}
+      run: |
+        set -euo pipefail
+        "$SBP_DS/scripts/package-hub-chart.sh" .sbp-ih "$RELEASE" "$RUNNER_TEMP/charts"
+        helm push "$RUNNER_TEMP/charts/pbp-$RELEASE.tgz" "oci://$CHARTS"
+
+    # ---------- record it ----------
+    - id: set
+      shell: bash
+      env:
+        SBP_DS: ${{ inputs.sbp-ds }}
+        ENV_REPO: ${{ inputs.env-repo }}
+        ENVIRONMENT: ${{ inputs.environment }}
+        RELEASE: ${{ steps.plan.outputs.release }}
+        COMMIT: ${{ steps.plan.outputs.commit }}
+      run: |
+        set -euo pipefail
+        rm -rf .sbp-ih
+        changed=$(python3 "$SBP_DS/generator/release.py" set "$ENV_REPO" "$ENVIRONMENT" --release "$RELEASE" --commit "$COMMIT")
+        echo "$changed"
+        [[ -n "$changed" ]] && echo "changed=true" >> "$GITHUB_OUTPUT" || echo "changed=false" >> "$GITHUB_OUTPUT"
+        python3 "$SBP_DS/generator/generate.py" "$ENV_REPO" --check

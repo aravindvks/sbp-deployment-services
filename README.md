@@ -13,7 +13,17 @@ Design: *SBP Deployment Services (SBP-DS) – Design v0.1*.
 | 1 | Environments repository template; generator from bank profile to Helm values for SBP-IH and SBP-O11y | Done |
 | 2 | Argo CD for each bank (generated Applications, projects, root), chart packaging, bootstrap for OCI | Done |
 | 8 | AWS, Azure and Google Cloud: each cloud's chart settings and first-time setup; Argo CD per cluster | Done (Google Cloud needs hub PR #47) |
-| 3–7, 9, 10 | CLI, control plane, web console, Terraform runner, progressive rollout, SBP-QA, DR drills | Not started |
+| 4 (part) | Release workflow: build and push only what an environment's registry lacks, then a release pull request; promote and roll back the same way | Done (OIDC push on AWS, Azure, Google Cloud needs hub PR #49) |
+| 3–7, 9, 10 | CLI, control plane (approvals, change windows, audit), web console, Terraform runner, progressive rollout, SBP-QA, DR drills | Not started |
+
+## The release workflow (step 4, first part)
+
+Each bank's environments repository has a `release` workflow (Actions tab; later the CLI and control plane run it).
+It plans from the profile and `env.yaml`, signs in to the environment's registry (OIDC on AWS, Azure and Google
+Cloud; OCIR token on OCI), builds and pushes only what is missing (the eleven images for the bank's market and
+modules, the chart with its O11y files), writes `release.yaml` and the generated files, and opens a pull request.
+Merging it deploys. Promote with `from_environment`; roll back by reverting the pull request, or by releasing an
+earlier version (nothing is rebuilt while it is still in the registry). See [docs/release.md](docs/release.md).
 
 ## What step 1 gives
 
@@ -28,7 +38,7 @@ Design: *SBP Deployment Services (SBP-DS) – Design v0.1*.
 
 ```bash
 pip install pyyaml
-python3 -m unittest discover -s tests -v                            # 69 tests
+python3 -m unittest discover -s tests -v                            # 84 tests
 python3 generator/generate.py template/sbp-env-template              # write generated/
 python3 generator/generate.py template/sbp-env-template --check      # CI: fail if out of date
 SBP_IH_REPO=../sutherland-banking-platform python3 -m unittest discover -s tests   # against the hub itself

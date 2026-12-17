@@ -14,6 +14,18 @@ jobs:
       - name: The template's generated values are committed and current
         run: python3 generator/generate.py template/sbp-env-template --check
 
+  # The release workflow, its action and the template's workflows: syntax, expressions and shell (actionlint).
+  workflows:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: pip install actionlint-py==1.7.7.23
+      - run: actionlint .github/workflows/*.yml template/sbp-env-template/.github/workflows/*.yml
+      - name: The release action is valid YAML with the steps it documents
+        run: |
+          pip install pyyaml==6.0.2
+          python3 -c "import yaml; a = yaml.safe_load(open('actions/release/action.yml')); assert a['runs']['using'] == 'composite'; print(len(a['runs']['steps']), 'steps')"
+
   # Renders the hub chart with the generated values, as Argo CD will. Needs read access to the hub repository:
   # a fine-grained token in the secret SBP_IH_READ_TOKEN. Without it the job says so and passes.
   helm-render:

@@ -190,6 +190,49 @@ def validate_env(e, name, profile, where):
          "live partner connectors are not built in SBP-IH yet; mark this environment 'planned: true' until they are")
     if profile["market"] in UPCOMING_MARKETS:
         need(target == "simulator", where, f"market '{profile['market']}' is upcoming: simulators only")
+    validate_release_settings(e, name, where)
+
+
+# The release workflow's push identity, per cloud: identifiers from the hub's Terraform, never credentials.
+# OCI has no GitHub OIDC; its release workflow uses the repository secrets OCIR_USERNAME and OCIR_TOKEN.
+CI_SETTINGS = {
+    "aws": {"awsRoleArn": (re.compile(r"arn:aws:iam::\d{12}:role/[\w+=,.@/-]+"), "terraform output release_role_arn")},
+    "azure": {"azureClientId": (GUID, "terraform output release_client_id"),
+              "azureSubscriptionId": (GUID, "terraform output subscription_id")},
+    "gcp": {"gcpWorkloadIdentityProvider": (
+                re.compile(r"projects/\d+/locations/global/workloadIdentityPools/[a-z0-9-]+/providers/[a-z0-9-]+"),
+                "terraform output release_workload_identity_provider"),
+            "gcpServiceAccount": (re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z0-9-]+\.iam\.gserviceaccount\.com"),
+                                  "terraform output release_service_account")},
+    "oci": {},
+}
+WEB_DEFAULTS = {"identityUrl": "http://localhost:8180", "grafanaUrl": "http://localhost:3001"}   # dev port-forwards
+
+
+def validate_release_settings(e, name, where):
+    """env.yaml's optional `ci` (who the release workflow pushes as) and `web` (addresses built into the web image)."""
+    ci = e.get("ci") or {}
+    need(isinstance(ci, dict), where, "ci must be a mapping")
+    allowed = CI_SETTINGS[e["cloud"]]
+    extra = sorted(set(ci) - set(allowed))
+    need(not extra, where, f"unknown ci settings {extra} on {e['cloud']}"
+                           + ("" if allowed else ": OCI uses the repository secrets OCIR_USERNAME and OCIR_TOKEN"))
+    if ci:
+        for k, (pattern, source) in allowed.items():
+            need(isinstance(ci.get(k), str) and pattern.fullmatch(ci[k]), where, f"ci.{k} must be the {source}")
+    web = e.get("web") or {}
+    need(isinstance(web, dict) and not set(web) - set(WEB_DEFAULTS), where,
+         f"web takes {sorted(WEB_DEFAULTS)}: the sign-in and Grafana addresses built into the web image")
+    for k, v in web.items():
+        need(isinstance(v, str) and re.fullmatch(r"https?://[^\s/]+(/[^\s]*)?", v), where, f"web.{k} must be a URL")
+    if name in PRODUCTION:
+        for k in WEB_DEFAULTS:
+            need(str(web.get(k, "")).startswith("https://"), where,
+                 f"production and DR need web.{k} on https (the default is a dev port-forward)")
+
+
+def web_urls(e):
+    return {**WEB_DEFAULTS, **(e.get("web") or {})}
 
 
 def is_ipv4(v):
@@ -818,6 +861,12 @@ def plan(repo, hub_values_demo, otel_config=None):
     if "prod" in releases and "dr" in releases:
         need(releases["prod"] == releases["dr"], "environments/dr/release.yaml",
              "production and DR must hold the same release, so failover never lands on an older version")
+    registries = {}
+    for e in deployed:
+        registries.setdefault(e["registry"], []).append(e)
+    for reg, envs in sorted(registries.items()):
+        need(len({json_key(web_urls(e)) for e in envs}) == 1, f"environments/*/env.yaml (registry {reg})",
+             "environments sharing a registry share the web image, so their web addresses must be the same")
     clusters = {}
     for e in deployed:
         clusters.setdefault(env_cluster(e), []).append(e)
@@ -858,6 +907,13 @@ def plan(repo, hub_values_demo, otel_config=None):
     return out, notes
 
 
+def no_longer_generated(repo, out):
+    """Files under argocd/ and environments/*/generated/ that this plan no longer writes."""
+    produced = {p.resolve() for p in out}
+    candidates = sorted([*repo.glob("argocd/**/*.yaml"), *repo.glob("environments/*/generated/*.yaml")])
+    return [f for f in candidates if f.resolve() not in produced]
+
+
 def default_hub_values_demo():
     here = pathlib.Path(__file__).resolve().parent.parent
     return load(here / "tests" / "fixtures" / "hub" / "values-demo.yaml")
@@ -877,16 +933,12 @@ def main(argv=None):
         return 2
     stale = []
     repo = pathlib.Path(a.repo)
-    produced = {p.resolve() for p in out}
-    candidates = sorted([*repo.glob("argocd/**/*.yaml"), *repo.glob("environments/*/generated/*.yaml")])
-    for f in candidates:
-        if True:
-            if f.resolve() not in produced:
-                if a.check:
-                    stale.append(f"{f} (no longer generated: delete it)")
-                else:
-                    f.unlink()
-                    print(f"removed {f}")
+    for f in no_longer_generated(repo, out):
+        if a.check:
+            stale.append(f"{f} (no longer generated: delete it)")
+        else:
+            f.unlink()
+            print(f"removed {f}")
     for path, text in out.items():
         current = path.read_text() if path.exists() else None
         if current == text:
