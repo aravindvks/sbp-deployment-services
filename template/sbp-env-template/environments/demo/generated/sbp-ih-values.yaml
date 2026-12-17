@@ -12,6 +12,8 @@ config:
   PBP_MARKET: uk
   REDIS_HOST: pbp-demo-cache.redis.uk-london-1.oci.oraclecloud.com
   THREDD_MODE: simulator
+connect:
+  ociConnectHarnessId: ocid1.connectharness.oc1.uk-london-1.REPLACE
 env: demo
 externalSecrets:
   enabled: true

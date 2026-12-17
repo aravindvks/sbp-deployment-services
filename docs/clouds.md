@@ -36,6 +36,31 @@ AWS, Azure and Google Cloud each environment is its own cluster. On OCI, environ
    Synced and Healthy, the ExternalSecrets are synced. No add-on is installed by hand. Then the hub's checks: runbook section 8, the smoke test and
    `scripts/demo-trace-payment.sh`.
 
+## OCI (`cloud: oci`)
+
+Before the bootstrap: the Streaming user, its group and auth token (Terraform does not create users); an OCIR
+repository `sbp-charts/pbp` for the chart; in OCI Vault, besides the hub's secrets: `pbp-<cluster>-sbp-git-read-token`,
+`pbp-<cluster>-sbp-registry-username` (`<namespace>/<user>`) and `pbp-<cluster>-sbp-registry-token` (an auth token),
+and with a card module `pbp-<env>-ehi-tls-crt` and `pbp-<env>-ehi-tls-key`. SBP-DS turns these into Argo CD's
+credentials, the `ocir` image pull secret and the `ehi-tls` certificate in each environment's namespace.
+
+```yaml
+cloud: oci
+region: uk-london-1
+registry: uk-london-1.ocir.io/NAMESPACE/pbp                       # terraform output registry
+charts: {url: uk-london-1.ocir.io/NAMESPACE/sbp-charts, oci: true}
+secrets:
+  vaultId: ocid1.vault.oc1...                                     # terraform output vault_id
+oci:
+  connectHarnessId: ocid1.connectharness.oc1...                   # terraform output connect_harness_id
+config:
+  DB_HOST: ...                      # terraform output postgres_endpoint
+  KAFKA_BOOTSTRAP: ...              # terraform output kafka_bootstrap
+  REDIS_HOST: ...                   # terraform output cache_endpoint
+  KEYCLOAK_JWKS: ...                # the identity domain's JWKS URL
+ehiSourceRanges: [203.0.113.0/24]   # with a card module: the card processor's ranges (the WAF from Terraform also)
+```
+
 ## AWS (`cloud: aws`)
 
 Before the bootstrap: hub PRs #46 and #48 or later applied (the operator's ECR token rights, the `sbp-charts/pbp`

@@ -74,6 +74,10 @@ spec:
     namespace: temporal
   - server: https://kubernetes.default.svc
     namespace: observability
+  - server: https://kubernetes.default.svc
+    namespace: pbp-demo
+  - server: https://kubernetes.default.svc
+    namespace: pbp-dev
   clusterResourceWhitelist:
   - group: '*'
     kind: '*'

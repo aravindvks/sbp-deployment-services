@@ -37,6 +37,7 @@ and says why.
 | `cluster` | The cluster it runs in | default the environment's name; on AWS, Azure and Google Cloud it must be (one cluster per environment) |
 | `namespace` | Kubernetes namespace | default `pbp-<env>`; different per environment in one cluster |
 | `config` `DB_HOST`, `KAFKA_BOOTSTRAP`, `REDIS_HOST`, `KEYCLOAK_JWKS` | Addresses the chart only has placeholders for | required on every cloud |
+| `oci` | `connectHarnessId`: the Streaming Connect configuration's OCID (terraform output `connect_harness_id`) | OCI only, required |
 | `aws` | `webHost`, `webCertificateArn`, `wafAclArn`, and `ehiCertificateArn` with a card module; `clusterName` and `vpcId` for the Load Balancer Controller | AWS only; see [clouds.md](clouds.md) |
 | `addons` | `temporal`, `o11yStack`, `loadBalancerController`: true or false | defaults: Temporal on, the stack with the open-source O11y backend, the controller on AWS; one set per cluster |
 | `azure` | `webPrivateIp`, `ehiPrivateIp`, `tenantId`, `externalSecretsClientId`, `keyVaultUri` | Azure only; see [clouds.md](clouds.md) |

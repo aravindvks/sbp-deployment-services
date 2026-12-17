@@ -49,15 +49,95 @@ spec:
             secretKeyRef:
               name: db-demo
               key: password
+        - name: DB_HOST
+          value: 10.20.20.10
         command:
-        - psql
-        - host=10.20.20.10 user=pbpadmin dbname=pbp sslmode=require
-        - -v
-        - ON_ERROR_STOP=1
+        - sh
         - -c
-        - ALTER ROLE pbpadmin WITH REPLICATION;
-        - -c
-        - SHOW wal_level;
+        - 'set -eu
+
+          psql "host=$DB_HOST user=pbpadmin dbname=postgres sslmode=require" -v ON_ERROR_STOP=1
+          <<''SQL''
+
+          SELECT ''CREATE DATABASE pbp'' WHERE NOT EXISTS (SELECT FROM pg_database
+          WHERE datname = ''pbp'')\gexec
+
+          ALTER ROLE pbpadmin WITH REPLICATION;
+
+          SHOW wal_level;
+
+          SQL
+
+          '
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pbp-demo
+  labels:
+    app.kubernetes.io/part-of: sbp
+    sbp.sutherland/bank: sample-bank-uk
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: ocir
+  namespace: pbp-demo
+  labels:
+    app.kubernetes.io/part-of: sbp
+    sbp.sutherland/bank: sample-bank-uk
+  annotations:
+    argocd.argoproj.io/sync-wave: '0'
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: oci-vault
+  target:
+    name: ocir
+    template:
+      type: kubernetes.io/dockerconfigjson
+      data:
+        .dockerconfigjson: '{"auths":{"uk-london-1.ocir.io":{"username":"{{ .username
+          }}","password":"{{ .password }}","auth":"{{ printf "%s:%s" .username .password
+          | b64enc }}"}}}'
+  data:
+  - secretKey: username
+    remoteRef:
+      key: pbp-nonprod-sbp-registry-username
+  - secretKey: password
+    remoteRef:
+      key: pbp-nonprod-sbp-registry-token
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: ehi-tls
+  namespace: pbp-demo
+  labels:
+    app.kubernetes.io/part-of: sbp
+    sbp.sutherland/bank: sample-bank-uk
+  annotations:
+    argocd.argoproj.io/sync-wave: '0'
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: oci-vault
+  target:
+    name: ehi-tls
+    template:
+      type: kubernetes.io/tls
+      data:
+        tls.crt: '{{ .crt }}'
+        tls.key: '{{ .key }}'
+  data:
+  - secretKey: crt
+    remoteRef:
+      key: pbp-demo-ehi-tls-crt
+  - secretKey: key
+    remoteRef:
+      key: pbp-demo-ehi-tls-key
 ---
 apiVersion: external-secrets.io/v1
 kind: ExternalSecret
@@ -108,12 +188,92 @@ spec:
             secretKeyRef:
               name: db-dev
               key: password
+        - name: DB_HOST
+          value: 10.20.20.10
         command:
-        - psql
-        - host=10.20.20.10 user=pbpadmin dbname=pbp sslmode=require
-        - -v
-        - ON_ERROR_STOP=1
+        - sh
         - -c
-        - ALTER ROLE pbpadmin WITH REPLICATION;
-        - -c
-        - SHOW wal_level;
+        - 'set -eu
+
+          psql "host=$DB_HOST user=pbpadmin dbname=postgres sslmode=require" -v ON_ERROR_STOP=1
+          <<''SQL''
+
+          SELECT ''CREATE DATABASE pbp'' WHERE NOT EXISTS (SELECT FROM pg_database
+          WHERE datname = ''pbp'')\gexec
+
+          ALTER ROLE pbpadmin WITH REPLICATION;
+
+          SHOW wal_level;
+
+          SQL
+
+          '
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pbp-dev
+  labels:
+    app.kubernetes.io/part-of: sbp
+    sbp.sutherland/bank: sample-bank-uk
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: ocir
+  namespace: pbp-dev
+  labels:
+    app.kubernetes.io/part-of: sbp
+    sbp.sutherland/bank: sample-bank-uk
+  annotations:
+    argocd.argoproj.io/sync-wave: '0'
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: oci-vault
+  target:
+    name: ocir
+    template:
+      type: kubernetes.io/dockerconfigjson
+      data:
+        .dockerconfigjson: '{"auths":{"uk-london-1.ocir.io":{"username":"{{ .username
+          }}","password":"{{ .password }}","auth":"{{ printf "%s:%s" .username .password
+          | b64enc }}"}}}'
+  data:
+  - secretKey: username
+    remoteRef:
+      key: pbp-nonprod-sbp-registry-username
+  - secretKey: password
+    remoteRef:
+      key: pbp-nonprod-sbp-registry-token
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: ehi-tls
+  namespace: pbp-dev
+  labels:
+    app.kubernetes.io/part-of: sbp
+    sbp.sutherland/bank: sample-bank-uk
+  annotations:
+    argocd.argoproj.io/sync-wave: '0'
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: oci-vault
+  target:
+    name: ehi-tls
+    template:
+      type: kubernetes.io/tls
+      data:
+        tls.crt: '{{ .crt }}'
+        tls.key: '{{ .key }}'
+  data:
+  - secretKey: crt
+    remoteRef:
+      key: pbp-dev-ehi-tls-crt
+  - secretKey: key
+    remoteRef:
+      key: pbp-dev-ehi-tls-key

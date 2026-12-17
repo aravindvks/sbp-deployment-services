@@ -63,6 +63,8 @@ def cloud_env(cloud, name="dev", **over):
     e = env(name)
     e.pop("cluster", None)
     e["cloud"] = cloud
+    if cloud != "oci":
+        e.pop("oci", None)
     if cloud == "aws":
         e.update(region="eu-west-2", registry="111122223333.dkr.ecr.eu-west-2.amazonaws.com/pbp",
                  aws=dict(AWS, clusterName="pbp-dev", vpcId="vpc-0abc123"), ehiSourceRanges=["203.0.113.0/24"])
@@ -442,12 +444,14 @@ class Addons(unittest.TestCase):
         for cloud, grant in g.REPLICATION_SQL.items():
             with self.subTest(cloud=cloud):
                 files = self.files({"dev": (cloud_env(cloud), release())})
-                secret, job = files["argocd/clusters/dev/platform/setup.yaml"]
+                secret, job = files["argocd/clusters/dev/platform/setup.yaml"][:2]
                 self.assertEqual(secret["spec"]["data"][0]["remoteRef"]["key"], "pbp-dev-db-password")
                 self.assertEqual(secret["spec"]["secretStoreRef"]["name"], g.SECRET_STORES[cloud])
                 cmd = job["spec"]["template"]["spec"]["containers"][0]["command"]
-                self.assertIn(grant, cmd)
-                self.assertIn("sslmode=require", cmd[1])
+                self.assertEqual(cmd[:2], ["sh", "-c"])
+                self.assertIn(grant, cmd[2])
+                self.assertIn("sslmode=require", cmd[2])
+                self.assertIn("CREATE DATABASE pbp", cmd[2])          # OCI's PostgreSQL does not create it
                 self.assertEqual(job["metadata"]["annotations"]["argocd.argoproj.io/hook"], "Sync")
 
     def test_o11y_stack_uses_the_hubs_collector_config_and_dashboard_ids(self):
@@ -462,6 +466,38 @@ class Addons(unittest.TestCase):
         apps = self.apps(self.files({"dev": (env(), release())}, prof=profile(o11y={"backend": "cloud-native"})), "nonprod")
         self.assertNotIn("kube-prometheus-stack", apps)
         self.assertIn("temporal", apps)
+
+    def test_oci_gets_its_connect_configuration_pull_secret_and_card_certificate(self):
+        files = self.files({"dev": (cloud_env("oci"), release())})
+        ih = files["environments/dev/generated/sbp-ih-values.yaml"][0]
+        self.assertTrue(ih["connect"]["ociConnectHarnessId"].startswith("ocid1.connectharness."))
+        docs = files["argocd/clusters/dev/platform/setup.yaml"]
+        by = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+        self.assertIn(("Namespace", "pbp-dev"), by)
+        pull = by[("ExternalSecret", "ocir")]
+        self.assertEqual(pull["metadata"]["namespace"], "pbp-dev")
+        self.assertEqual(pull["spec"]["target"]["template"]["type"], "kubernetes.io/dockerconfigjson")
+        self.assertIn("uk-london-1.ocir.io", pull["spec"]["target"]["template"]["data"][".dockerconfigjson"])
+        self.assertEqual([d["remoteRef"]["key"] for d in pull["spec"]["data"]],
+                         ["pbp-dev-sbp-registry-username", "pbp-dev-sbp-registry-token"])
+        tls = by[("ExternalSecret", "ehi-tls")]
+        self.assertEqual(tls["spec"]["target"]["template"]["type"], "kubernetes.io/tls")
+        platform = files["argocd/clusters/dev/apps/projects.yaml"][2]
+        self.assertIn("pbp-dev", {d["namespace"] for d in platform["spec"]["destinations"]})
+
+    def test_oci_needs_its_connect_configuration(self):
+        e = cloud_env("oci")
+        del e["oci"]
+        with Repo(envs={"dev": (e, release())}) as repo:
+            with self.assertRaises(g.ProfileError) as ctx:
+                repo.plan()
+        self.assertIn("connect_harness_id", str(ctx.exception))
+
+    def test_oci_without_temporal_still_gets_its_secrets(self):
+        files = self.files({"dev": (cloud_env("oci", addons={"temporal": False}), release())})
+        kinds = [(d["kind"], d["metadata"]["name"]) for d in files["argocd/clusters/dev/platform/setup.yaml"]]
+        self.assertNotIn(("Job", "db-setup-dev"), kinds)
+        self.assertIn(("ExternalSecret", "ocir"), kinds)
 
     def test_addons_can_be_turned_off(self):
         e = cloud_env("aws", addons={"temporal": False, "o11yStack": False, "loadBalancerController": False})
@@ -490,7 +526,7 @@ class Addons(unittest.TestCase):
         platform = files["argocd/clusters/dev/apps/projects.yaml"][2]
         self.assertEqual(set(platform["spec"]["sourceRepos"]),
                          {r for r, _, _ in g.ADDON_CHARTS.values()} | {"https://github.com/aravindvks/sbp-env-sample-bank-uk"})
-        self.assertEqual({d["namespace"] for d in platform["spec"]["destinations"]}, {"kube-system", "temporal", "observability"})
+        self.assertEqual({d["namespace"] for d in platform["spec"]["destinations"]}, {"kube-system", "temporal", "observability", "pbp-dev"})
 
 
 class ParityWithHubCI(unittest.TestCase):

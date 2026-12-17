@@ -222,7 +222,7 @@ def validate_cloud(e, name, profile, where):
          f"addons takes {ADDON_KEYS}, each true or false")
     need(not given.get("loadBalancerController") or cloud == "aws", where, "addons.loadBalancerController is for AWS")
     cards = any(m in CARD_MODULES for m in profile["modules"])
-    for other in ("aws", "azure", "gcp"):
+    for other in ("oci", "aws", "azure", "gcp"):
         need(other == cloud or other not in e, where, f"an '{other}' block on a {cloud} environment")
     ranges = e.get("ehiSourceRanges")
     if ranges is not None:
@@ -233,6 +233,11 @@ def validate_cloud(e, name, profile, where):
     if cloud == "oci":
         need(isinstance((e.get("secrets") or {}).get("vaultId"), str), where,
              "secrets.vaultId (the OCI Vault OCID) is required on OCI")
+        o = e.get("oci") or {}
+        need(isinstance(o.get("connectHarnessId"), str) and o["connectHarnessId"].startswith("ocid1.connectharness."), where,
+             "oci.connectHarnessId must be the Streaming Connect configuration's OCID (terraform output connect_harness_id)")
+        extra = sorted(set(o) - {"connectHarnessId"})
+        need(not extra, where, f"unknown oci settings {extra}")
     if cloud in ("aws", "azure", "gcp"):
         need(e.get("cluster", name) == name, where,
              f"on {cloud}, a cluster holds one environment and is named after it: the hub's Terraform builds one "
@@ -332,6 +337,8 @@ def ih_values(profile, env, release, hub_values_demo):
         "services": services,
         "externalSecrets": externals,
     }
+    if env["cloud"] == "oci":
+        values["connect"] = {"ociConnectHarnessId": env["oci"]["connectHarnessId"]}
     if env["cloud"] == "aws":
         values["aws"] = {k: v for k, v in env["aws"].items()
                          if k in ("webHost", "webCertificateArn", "ehiCertificateArn", "wafAclArn")}
@@ -640,33 +647,68 @@ def o11y_stack(profile, cluster, otel_config):
             helm_app(profile, cluster, "otel-collector", "observability", otel, -1)]
 
 
-def platform_setup(profile, cluster, envs):
-    """Raw manifests (argocd/clusters/<cluster>/platform/): per environment, the database admin password from the
-    vault, and a job that gives the admin user replication for the outbox relay. Temporal keeps its own databases
-    on the cluster's first environment's database server (first by name), with a namespace per environment."""
+def db_setup_script(cloud):
+    """Idempotent: create the services' database where the cloud did not (OCI), give the admin replication for the
+    outbox relay, and print wal_level (it must be logical)."""
+    return ("set -eu\n"
+            "psql \"host=$DB_HOST user=" + DB_ADMIN + " dbname=postgres sslmode=require\" -v ON_ERROR_STOP=1 <<'SQL'\n"
+            "SELECT 'CREATE DATABASE pbp' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'pbp')\\gexec\n"
+            + REPLICATION_SQL[cloud] + "\n"
+            "SHOW wal_level;\n"
+            "SQL\n")
+
+
+def vault_secret(profile, cloud, name, namespace, secret_type, data, keys, wave="0"):
+    return {"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecret",
+            "metadata": {"name": name, "namespace": namespace, "labels": labels(profile),
+                         "annotations": {"argocd.argoproj.io/sync-wave": wave}},
+            "spec": {"refreshInterval": "1h",
+                     "secretStoreRef": {"kind": "ClusterSecretStore", "name": SECRET_STORES[cloud]},
+                     "target": {"name": name, **({"template": {"type": secret_type, "data": data}} if secret_type else {})},
+                     "data": [{"secretKey": k, "remoteRef": {"key": v}} for k, v in keys.items()]}}
+
+
+def platform_setup(profile, cluster, envs, with_db):
+    """Raw manifests (argocd/clusters/<cluster>/platform/), deployed by the cluster's platform-setup Application:
+    - with Temporal: per environment, the database admin password from the vault and a job that creates the services'
+      database where needed and gives the admin replication for the outbox relay. Temporal keeps its own databases on
+      the cluster's first environment's database server (first by name), with a namespace per environment.
+    - on OCI: per environment, the `ocir` image pull secret and, with a card module, the card entry's `ehi-tls`
+      certificate, both from the vault, in the environment's namespace."""
     cloud = envs[0]["cloud"]
+    cards = any(m in CARD_MODULES for m in profile["modules"])
     docs = []
     for e in envs:
         name = e["environment"]
-        docs.append({"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecret",
-                     "metadata": {"name": f"db-{name}", "namespace": "temporal", "labels": labels(profile),
-                                  "annotations": {"argocd.argoproj.io/sync-wave": "0"}},
-                     "spec": {"refreshInterval": "1h",
-                              "secretStoreRef": {"kind": "ClusterSecretStore", "name": SECRET_STORES[cloud]},
-                              "target": {"name": f"db-{name}"},
-                              "data": [{"secretKey": "password", "remoteRef": {"key": f"pbp-{name}-db-password"}}]}})
-        docs.append({"apiVersion": "batch/v1", "kind": "Job",
-                     "metadata": {"name": f"db-setup-{name}", "namespace": "temporal", "labels": labels(profile),
-                                  "annotations": {"argocd.argoproj.io/hook": "Sync",
-                                                  "argocd.argoproj.io/hook-delete-policy": "BeforeHookCreation",
-                                                  "argocd.argoproj.io/sync-wave": "1"}},
-                     "spec": {"backoffLimit": 10, "ttlSecondsAfterFinished": 86400, "template": {"spec": {
-                         "restartPolicy": "OnFailure",
-                         "containers": [{"name": "psql", "image": "postgres:16-alpine",
-                                         "env": [{"name": "PGPASSWORD", "valueFrom": {"secretKeyRef": {
-                                             "name": f"db-{name}", "key": "password"}}}],
-                                         "command": ["psql", f"host={e['config']['DB_HOST']} user={DB_ADMIN} dbname=pbp sslmode=require",
-                                                     "-v", "ON_ERROR_STOP=1", "-c", REPLICATION_SQL[cloud], "-c", "SHOW wal_level;"]}]}}}})
+        if with_db:
+            docs.append(vault_secret(profile, cloud, f"db-{name}", "temporal", None, None,
+                                     {"password": f"pbp-{name}-db-password"}))
+            docs.append({"apiVersion": "batch/v1", "kind": "Job",
+                         "metadata": {"name": f"db-setup-{name}", "namespace": "temporal", "labels": labels(profile),
+                                      "annotations": {"argocd.argoproj.io/hook": "Sync",
+                                                      "argocd.argoproj.io/hook-delete-policy": "BeforeHookCreation",
+                                                      "argocd.argoproj.io/sync-wave": "1"}},
+                         "spec": {"backoffLimit": 10, "ttlSecondsAfterFinished": 86400, "template": {"spec": {
+                             "restartPolicy": "OnFailure",
+                             "containers": [{"name": "psql", "image": "postgres:16-alpine",
+                                             "env": [{"name": "PGPASSWORD", "valueFrom": {"secretKeyRef": {
+                                                         "name": f"db-{name}", "key": "password"}}},
+                                                     {"name": "DB_HOST", "value": e["config"]["DB_HOST"]}],
+                                             "command": ["sh", "-c", db_setup_script(cloud)]}]}}}})
+        if cloud == "oci":
+            ns = env_namespace(e)
+            host = registry_host(e["registry"])
+            docs.append({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": ns, "labels": labels(profile)}})
+            auth = ('{"auths":{"' + host + '":{"username":"{{ .username }}","password":"{{ .password }}",'
+                    '"auth":"{{ printf "%s:%s" .username .password | b64enc }}"}}}')
+            docs.append(vault_secret(profile, cloud, "ocir", ns, "kubernetes.io/dockerconfigjson",
+                                     {".dockerconfigjson": auth},
+                                     {"username": f"pbp-{cluster}-sbp-registry-username",
+                                      "password": f"pbp-{cluster}-sbp-registry-token"}))
+            if cards:
+                docs.append(vault_secret(profile, cloud, "ehi-tls", ns, "kubernetes.io/tls",
+                                         {"tls.crt": "{{ .crt }}", "tls.key": "{{ .key }}"},
+                                         {"crt": f"pbp-{name}-ehi-tls-crt", "key": f"pbp-{name}-ehi-tls-key"}))
     return docs
 
 
@@ -687,7 +729,7 @@ def platform_app(profile, settings, cluster):
     }
 
 
-def platform_project(profile, settings):
+def platform_project(profile, settings, envs):
     def project(cluster):
         return {"apiVersion": "argoproj.io/v1alpha1", "kind": "AppProject",
                 "metadata": {"name": f"sbp-{profile['bank']}-{cluster}-platform", "namespace": "argocd",
@@ -696,7 +738,8 @@ def platform_project(profile, settings):
                                         "pinned chart versions SBP-DS generates",
                          "sourceRepos": sorted({r for r, _, _ in ADDON_CHARTS.values()} | {settings["envRepo"]["url"]}),
                          "destinations": [{"server": IN_CLUSTER, "namespace": ns}
-                                          for ns in ("kube-system", "temporal", "observability")],
+                                          for ns in ["kube-system", "temporal", "observability"]
+                                          + [env_namespace(e) for e in envs]],
                          # Charts with CRDs, cluster roles and webhooks (the Prometheus Operator, the controller).
                          "clusterResourceWhitelist": [{"group": "*", "kind": "*"}]}}
     return project
@@ -713,7 +756,8 @@ def cluster_addons(profile, settings, cluster, envs, otel_config):
                               "serviceAccount": {"name": "aws-load-balancer-controller"}}, -2))
     if on["temporal"]:
         apps.append(helm_app(profile, cluster, "temporal", "temporal", temporal_values(envs[0], envs), -1))
-        platform = platform_setup(profile, cluster, envs)
+    platform = platform_setup(profile, cluster, envs, with_db=on["temporal"])
+    if platform:
         apps.append(platform_app(profile, settings, cluster))
     if on["o11yStack"]:
         apps += o11y_stack(profile, cluster, otel_config)
@@ -798,7 +842,7 @@ def plan(repo, hub_values_demo, otel_config=None):
         apps, platform = cluster_addons(profile, settings, cluster, envs, otel_config)
         projects = argocd_projects(profile, settings, cluster, envs)
         if apps:
-            projects.append(platform_project(profile, settings)(cluster))
+            projects.append(platform_project(profile, settings, envs)(cluster))
             out[base / "apps" / "addons.yaml"] = render_all(apps)
         if platform:
             out[base / "platform" / "setup.yaml"] = render_all(platform)

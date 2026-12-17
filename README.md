@@ -28,7 +28,7 @@ Design: *SBP Deployment Services (SBP-DS) – Design v0.1*.
 
 ```bash
 pip install pyyaml
-python3 -m unittest discover -s tests -v                            # 66 tests
+python3 -m unittest discover -s tests -v                            # 69 tests
 python3 generator/generate.py template/sbp-env-template              # write generated/
 python3 generator/generate.py template/sbp-env-template --check      # CI: fail if out of date
 SBP_IH_REPO=../sutherland-banking-platform python3 -m unittest discover -s tests   # against the hub itself
@@ -71,7 +71,7 @@ versions (`ADDON_CHARTS` in the generator), in order, before the hub:
 
 | Wave | Add-on | Chart |
 | --- | --- | --- |
-| -3 | Database setup: replication for the outbox relay, per environment (the cloud's SQL), from the vault's password | raw manifests in `argocd/clusters/<cluster>/platform/` |
+| -3 | Database setup: the `pbp` database where the cloud did not make it (OCI), replication for the outbox relay (the cloud's SQL), from the vault's password; on OCI also the `ocir` image pull secret and the `ehi-tls` certificate from the vault | raw manifests in `argocd/clusters/<cluster>/platform/` |
 | -2 | AWS Load Balancer Controller (AWS) | `aws-load-balancer-controller` 3.8.0 |
 | -2 | Prometheus, Grafana and the Prometheus Operator | `kube-prometheus-stack` 96.5.0 |
 | -1 | Temporal, creating its own databases and schema, one namespace per environment | `temporal` 1.9.0 |
