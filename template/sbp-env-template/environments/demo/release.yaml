@@ -1,0 +1,12 @@
+# What this environment runs. Promotion is a pull request that copies this file to the next environment.
+apiVersion: sbp.sutherland/v1
+kind: Release
+release: "2026.12.1"
+products:
+  sbp-ih:
+    commit: 428ff9729835b9d5637b1e0f0917669b5b5bd88d    # images are tagged with this SHA
+    builtFor:                                         # what the images were built with; must match the profile
+      market: uk
+      modules: [onboarding, payments, compliance, cards, creditcards, recon]
+  sbp-o11y:
+    commit: 428ff9729835b9d5637b1e0f0917669b5b5bd88d    # O11y lives in the hub chart today

@@ -1,0 +1,15 @@
+# Every pull request: the generated values must match bank-profile.yaml, env.yaml and release.yaml.
+name: check
+on: [pull_request, push]
+jobs:
+  generated-values:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: aravindvks/sbp-deployment-services
+          path: .sbp-ds
+          token: ${{ secrets.SBP_DS_READ_TOKEN }}
+      - run: pip install pyyaml==6.0.2
+      - run: python3 .sbp-ds/generator/generate.py . --check
