@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-time bootstrap of one cluster of a bank, on OCI (OKE), AWS (EKS) or Azure (AKS): the External Secrets
+# One-time bootstrap of one cluster of a bank, on OCI (OKE), AWS (EKS), Azure (AKS) or Google Cloud (GKE): the External Secrets
 # operator, Argo CD, the cloud vault store and Argo CD's Git and chart registry credentials, then the cluster's
 # root Application. From then on Argo CD keeps the cluster in step with the bank's environments repository;
 # nothing pushes to the cluster again.
@@ -22,7 +22,7 @@ source "$here/versions.env"
 python3 "$root/generator/generate.py" "$repo" --check
 dir="$repo/argocd/clusters/$cluster"
 [[ -d "$dir/apps" ]] || { echo "no cluster '$cluster' in $repo/argocd/clusters" >&2; exit 2; }
-[[ -f "$dir/bootstrap.yaml" ]] || { echo "no bootstrap for cluster '$cluster' yet (Google Cloud comes later in step 8)" >&2; exit 2; }
+[[ -f "$dir/bootstrap.yaml" ]] || { echo "no bootstrap.yaml for cluster '$cluster': run the generator" >&2; exit 2; }
 cloud=$(python3 -c "import sys,yaml; print(next(d for d in yaml.safe_load_all(open(sys.argv[1])) if d)['metadata']['name'])" "$dir/bootstrap.yaml")
 k() { kubectl --context "$ctx" "$@"; }
 h() { helm --kube-context "$ctx" "$@"; }
@@ -38,6 +38,8 @@ case $cloud in
              echo "  - the AWS Load Balancer Controller (runbook 03, section 9)" ;;
   azure-key-vault) echo "  - the federated identity for external-secrets/external-secrets, with AcrPull (infra/terraform/azure)"
              echo "  - AKS workload identity enabled; in Key Vault: pbp-$cluster-sbp-git-read-token" ;;
+  gcp-secret-manager) echo "  - GKE Workload Identity, and the external-secrets service account bound to its Google account (infra/terraform/gcp)"
+             echo "  - a value in Secret Manager for pbp-$cluster-sbp-git-read-token (Terraform creates the secret, not its value)" ;;
 esac
 echo "  - the packaged hub chart pushed to the chart registry (scripts/package-hub-chart.sh)"
 if [[ -z "$yes" ]]; then read -r -p "Type the context name to continue: " answer; [[ "$answer" == "$ctx" ]] || exit 1; fi

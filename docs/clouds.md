@@ -2,14 +2,15 @@
 
 The same steps on every cloud; only the prerequisites, the `env.yaml` settings and the credentials differ. The hub's
 Terraform (`infra/terraform/<cloud>` in `sutherland-banking-platform`) builds one cluster per environment, so on
-AWS and Azure each environment is its own cluster. On OCI, environments may share a cluster (`cluster: nonprod`).
+AWS, Azure and Google Cloud each environment is its own cluster. On OCI, environments may share a cluster (`cluster: nonprod`).
 
 | | OCI (OKE) | AWS (EKS) | Azure (AKS) | Google Cloud (GKE) |
 | --- | --- | --- | --- | --- |
 | Values and Argo CD Applications | Yes | Yes | Yes | Yes |
-| Bootstrap (`bootstrap/bootstrap.sh`) | Yes | Yes | Yes | Later in step 8 |
-| Vault store | `oci-vault`, instance principal | `aws-secrets-manager`, EKS Pod Identity | `azure-key-vault`, workload identity | — |
-| Chart registry credentials | Read from the vault | ECR tokens minted by the operator (no stored key) | ACR tokens minted by the operator (no stored key) | — |
+| Bootstrap (`bootstrap/bootstrap.sh`) | Yes | Yes | Yes | Yes |
+| Vault store | `oci-vault`, instance principal | `aws-secrets-manager`, EKS Pod Identity | `azure-key-vault`, workload identity | `gcp-secret-manager`, GKE Workload Identity |
+| Chart registry credentials | Read from the vault | ECR tokens minted by the operator (no stored key) | ACR tokens minted by the operator (no stored key) | Artifact Registry tokens minted by the operator (no stored key) |
+| Hub Terraform needed | — | PR #46 | PR #46 | PR #47 |
 | Proven in CI | Argo CD in kind (OCI settings) | Generated files tested | Generated files tested | Generated files tested |
 
 ## Steps (any cloud)
@@ -81,8 +82,38 @@ azure:
 The Application Gateway (Terraform) is the public entry for web and the card entry on Azure, so `ehiSourceRanges`
 is not used there.
 
+## Google Cloud (`cloud: gcp`)
+
+Before the bootstrap: hub PR #47 or later applied (the `sbp-charts` repository, the operator's read access to it,
+and the `pbp-<env>-sbp-git-read-token` secret, whose value you add with `gcloud secrets versions add`); GKE with
+Workload Identity (the hub's Terraform enables it).
+
+```yaml
+cloud: gcp
+region: europe-west2
+registry: europe-west2-docker.pkg.dev/PROJECT_ID/pbp                  # terraform output registry
+charts: {url: europe-west2-docker.pkg.dev/PROJECT_ID/sbp-charts, oci: true}   # terraform output charts_registry
+config:
+  DB_HOST: ...                      # terraform output postgres_endpoint
+  KAFKA_BOOTSTRAP: ...              # terraform output kafka_bootstrap
+  REDIS_HOST: ...                   # terraform output cache_endpoint
+  KEYCLOAK_JWKS: ...                # Keycloak, brokering to Cloud Identity or the bank's directory
+gcp:
+  webHost: bank-dev.example.co.uk
+  ehiHost: ehi-dev.example.co.uk                # with a card module
+  staticIpName: pbp-dev-web                     # terraform output web_ip_name
+  certificateName: pbp-dev-web                  # terraform output certificate_name
+  securityPolicy: pbp-dev-edge                  # terraform output security_policy_name
+  sslPolicy: pbp-dev-tls                        # terraform output ssl_policy_name
+  projectId: PROJECT_ID                         # terraform output project_id
+  clusterName: pbp-dev                          # terraform output cluster_name
+  externalSecretsServiceAccount: pbp-dev-ext-secrets@PROJECT_ID.iam.gserviceaccount.com   # terraform output external_secrets_service_account
+```
+
+Cloud Armor (Terraform) restricts the card entry on Google Cloud, so `ehiSourceRanges` is not used there.
+
 ## Not yet proven on a real cloud
 
 The CI proof runs Argo CD in kind with the OCI settings. The cloud-specific parts (each vault store, the ECR and
-ACR token generators, workload identity on AKS, Pod Identity on EKS) are generated and tested as files, and have not
-yet been applied to a real EKS or AKS cluster.
+ACR and Artifact Registry token generators, workload identity on AKS and GKE, Pod Identity on EKS) are generated and
+tested as files, and have not yet been applied to a real EKS, AKS or GKE cluster.

@@ -16,9 +16,9 @@ environment):
                                       it, and the root Application that keeps them (and itself) in step with Git
   argocd/clusters/<cluster>/bootstrap.yaml
                                       what the one-time bootstrap applies: the cloud vault store and Argo CD's
-                                      Git and chart registry credentials (OCI, AWS and Azure)
+                                      Git and chart registry credentials (OCI, AWS, Azure, Google Cloud)
   argocd/clusters/<cluster>/external-secrets-values.yaml
-                                      the External Secrets operator's Helm values (Azure: workload identity)
+                                      the External Secrets operator's Helm values (Azure, Google Cloud: workload identity)
 
 Argo CD renders the hub's packaged chart with values-<cloud>.yaml from the chart, then the two generated files.
 
@@ -51,7 +51,8 @@ SIZES = ["small", "standard"]
 CARD_MODULES = ["cards", "creditcards"]
 # The chart's own values-<cloud>.yaml holds placeholders for these: every environment must set them.
 REQUIRED_CONFIG = ["DB_HOST", "KAFKA_BOOTSTRAP", "REDIS_HOST", "KEYCLOAK_JWKS"]
-BOOTSTRAP_CLOUDS = ["oci", "aws", "azure"]          # Google Cloud: later in step 8
+BOOTSTRAP_CLOUDS = ["oci", "aws", "azure", "gcp"]
+GCP_NAME = re.compile(r"[a-z]([-a-z0-9]{0,61}[a-z0-9])?")      # Google Cloud resource names
 GUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 HOSTNAME = re.compile(r"(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 ESO = {"name": "external-secrets", "namespace": "external-secrets"}      # the operator's service account
@@ -188,18 +189,18 @@ def is_cidr(v):
 def validate_cloud(e, name, profile, where):
     cloud = e["cloud"]
     cards = any(m in CARD_MODULES for m in profile["modules"])
-    for other in ("aws", "azure"):
+    for other in ("aws", "azure", "gcp"):
         need(other == cloud or other not in e, where, f"an '{other}' block on a {cloud} environment")
     ranges = e.get("ehiSourceRanges")
     if ranges is not None:
-        need(cloud != "azure", where, "on Azure the Application Gateway from Terraform restricts the card entry; "
-                                      "leave ehiSourceRanges out")
+        need(cloud not in ("azure", "gcp"), where, "on Azure (Application Gateway) and Google Cloud (Cloud Armor), "
+                                                   "Terraform restricts the card entry; leave ehiSourceRanges out")
         need(isinstance(ranges, list) and ranges and all(is_cidr(r) for r in ranges), where,
              "ehiSourceRanges must be a list of CIDRs (the card processor's egress ranges)")
     if cloud == "oci":
         need(isinstance((e.get("secrets") or {}).get("vaultId"), str), where,
              "secrets.vaultId (the OCI Vault OCID) is required on OCI")
-    if cloud in ("aws", "azure"):
+    if cloud in ("aws", "azure", "gcp"):
         need(e.get("cluster", name) == name, where,
              f"on {cloud}, a cluster holds one environment and is named after it: the hub's Terraform builds one "
              "cluster per environment, and the secrets operator may read only pbp-<env>-* secrets")
@@ -229,6 +230,24 @@ def validate_cloud(e, name, profile, where):
              where, "azure.keyVaultUri must be the vault's https://<name>.vault.azure.net/ (terraform output key_vault_uri)")
         extra = sorted(set(z) - {"webPrivateIp", "ehiPrivateIp", "tenantId", "externalSecretsClientId", "keyVaultUri"})
         need(not extra, where, f"unknown azure settings {extra}")
+    if cloud == "gcp":
+        c = e.get("gcp") or {}
+        hosts = ["webHost"] + (["ehiHost"] if cards else [])
+        for k in hosts:
+            need(isinstance(c.get(k), str) and HOSTNAME.fullmatch(c[k]), where,
+                 f"gcp.{k} must be a host name" + (" (with a card module: the card entry's host)" if k == "ehiHost" else ""))
+        for k, out in (("staticIpName", "web_ip_name"), ("certificateName", "certificate_name"),
+                       ("securityPolicy", "security_policy_name"), ("sslPolicy", "ssl_policy_name"),
+                       ("clusterName", "cluster_name")):
+            need(isinstance(c.get(k), str) and GCP_NAME.fullmatch(c[k]), where, f"gcp.{k} must be a name (terraform output {out})")
+        need(isinstance(c.get("projectId"), str) and re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", c["projectId"]), where,
+             "gcp.projectId must be the project ID (terraform output project_id)")
+        need(isinstance(c.get("externalSecretsServiceAccount"), str)
+             and c["externalSecretsServiceAccount"].endswith(".iam.gserviceaccount.com"), where,
+             "gcp.externalSecretsServiceAccount must be the service account e-mail (terraform output external_secrets_service_account)")
+        extra = sorted(set(c) - {"webHost", "ehiHost", "staticIpName", "certificateName", "securityPolicy", "sslPolicy",
+                                 "projectId", "clusterName", "externalSecretsServiceAccount"})
+        need(not extra, where, f"unknown gcp settings {extra}")
 
 
 def validate_release(r, profile, where):
@@ -279,6 +298,9 @@ def ih_values(profile, env, release, hub_values_demo):
         values["aws"] = dict(env["aws"])
     if env["cloud"] == "azure":
         values["azure"] = {k: env["azure"][k] for k in ("webPrivateIp", "ehiPrivateIp")}
+    if env["cloud"] == "gcp":
+        values["gcp"] = {k: v for k, v in env["gcp"].items()
+                         if k in ("webHost", "ehiHost", "staticIpName", "certificateName", "securityPolicy", "sslPolicy")}
     if env.get("ehiSourceRanges"):
         values["ehiLoadBalancer"] = {"sourceRanges": list(env["ehiSourceRanges"])}
     return values
@@ -425,12 +447,22 @@ def cluster_store(cloud, env):
         # EKS Pod Identity: the hub's Terraform associates the operator's service account with a role that reads
         # pbp-<env>-* secrets. No auth block: the operator uses that role.
         provider = {"aws": {"service": "SecretsManager", "region": env["region"]}}
-    else:
+    elif cloud == "azure":
         z = env["azure"]
         provider = {"azurekv": {"authType": "WorkloadIdentity", "vaultUrl": z["keyVaultUri"],
                                 "tenantId": z["tenantId"], "serviceAccountRef": dict(ESO)}}
+    else:
+        # GKE Workload Identity: the operator's Kubernetes service account acts as the Google service account the
+        # hub's Terraform gives Secret Manager access (pbp-<env>-* secrets, one by one).
+        provider = {"gcpsm": {"projectID": env["gcp"]["projectId"], "auth": gke_identity(env)}}
     return {"apiVersion": "external-secrets.io/v1", "kind": "ClusterSecretStore",
             "metadata": {"name": SECRET_STORES[cloud]}, "spec": {"provider": provider}}
+
+
+def gke_identity(env):
+    c = env["gcp"]
+    return {"workloadIdentity": {"clusterLocation": env["region"], "clusterName": c["clusterName"],
+                                 "clusterProjectID": c["projectId"], "serviceAccountRef": dict(ESO)}}
 
 
 def registry_host(url):
@@ -483,6 +515,12 @@ def cluster_bootstrap(profile, settings, cluster, envs):
                       "spec": {"registry": host, "tenantId": env["azure"]["tenantId"],
                                "auth": {"workloadIdentity": {"serviceAccountRef": dict(ESO)}}}},
                      from_generator("sbp-chart-credentials", repo_data, "ACRAccessToken", "sbp-acr-token", "1h")]
+        elif cloud == "gcp" and host.endswith("-docker.pkg.dev"):
+            # Short-lived Artifact Registry tokens through the operator's Workload Identity (reader, hub Terraform).
+            docs += [{"apiVersion": GENERATORS, "kind": "GCRAccessToken",
+                      "metadata": {"name": "sbp-gar-token", "namespace": "argocd", "labels": labels(profile)},
+                      "spec": {"projectID": env["gcp"]["projectId"], "auth": gke_identity(env)}},
+                     from_generator("sbp-chart-credentials", repo_data, "GCRAccessToken", "sbp-gar-token", "30m")]
         else:
             docs.append(from_vault("sbp-chart-credentials", "repository", repo_data,
                                    {"username": f"{prefix}-registry-username", "password": f"{prefix}-registry-token"}))
@@ -497,6 +535,9 @@ def eso_values(cloud, env):
                     "azure.workload.identity/client-id": z["externalSecretsClientId"],
                     "azure.workload.identity/tenant-id": z["tenantId"]}},
                 "podLabels": {"azure.workload.identity/use": "true"}}
+    if cloud == "gcp":
+        return {"serviceAccount": {"name": ESO["name"], "annotations": {
+                    "iam.gke.io/gcp-service-account": env["gcp"]["externalSecretsServiceAccount"]}}}
     # OCI: instance principal; AWS: Pod Identity association on this service account, from the hub's Terraform.
     return {"serviceAccount": {"name": ESO["name"]}}
 

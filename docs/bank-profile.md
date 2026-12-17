@@ -34,12 +34,13 @@ and says why.
 | `registry` | Image registry | from `terraform output` |
 | `secrets.vaultId` | OCI Vault OCID | required on OCI; one vault per cluster; the secrets stay in the vault |
 | `config` | Non-secret addresses for the hub's ConfigMap | no key that looks like a credential; not the keys SBP-DS derives |
-| `cluster` | The cluster it runs in | default the environment's name; on AWS and Azure it must be (one cluster per environment) |
+| `cluster` | The cluster it runs in | default the environment's name; on AWS, Azure and Google Cloud it must be (one cluster per environment) |
 | `namespace` | Kubernetes namespace | default `pbp-<env>`; different per environment in one cluster |
 | `config` `DB_HOST`, `KAFKA_BOOTSTRAP`, `REDIS_HOST`, `KEYCLOAK_JWKS` | Addresses the chart only has placeholders for | required on every cloud |
 | `aws` | `webHost`, `webCertificateArn`, `wafAclArn`, and `ehiCertificateArn` with a card module | AWS only; see [clouds.md](clouds.md) |
 | `azure` | `webPrivateIp`, `ehiPrivateIp`, `tenantId`, `externalSecretsClientId`, `keyVaultUri` | Azure only; see [clouds.md](clouds.md) |
-| `ehiSourceRanges` | The card processor's egress CIDRs, for the card entry | required on AWS with a card module; not on Azure |
+| `gcp` | `webHost`, `ehiHost` with a card module, `staticIpName`, `certificateName`, `securityPolicy`, `sslPolicy`, `projectId`, `clusterName`, `externalSecretsServiceAccount` | Google Cloud only; see [clouds.md](clouds.md) |
+| `ehiSourceRanges` | The card processor's egress CIDRs, for the card entry | required on AWS with a card module; not on Azure or Google Cloud |
 | `charts` | This environment's chart registry, in place of `sbp-ds.yaml`'s | same rules; one per cluster |
 | `approvers`, `changeWindows` | Production gates | two or more approvers for production and DR; windows used from step 4 |
 
@@ -62,7 +63,7 @@ and deployed once the QA team provides its chart.
 | other `config` | env.yaml `config` |
 | `services` | `size`; the vendor simulator only with `partnerTargets: simulator` |
 | `externalSecrets` | the cloud's vault: OCI Vault, Azure Key Vault, AWS Secrets Manager, Google Secret Manager |
-| `aws.*`, `azure.*` | env.yaml's cloud block (Azure: the two private IPs) |
+| `aws.*`, `azure.*`, `gcp.*` | env.yaml's cloud block (Azure: the two private IPs; Google Cloud: the load balancer's settings) |
 | `ehiLoadBalancer.sourceRanges` | env.yaml `ehiSourceRanges` |
 | `observability.*` | profile `o11y.backend` and the cloud |
 
