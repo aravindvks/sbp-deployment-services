@@ -12,7 +12,8 @@ Design: *SBP Deployment Services (SBP-DS) – Design v0.1*.
 | --- | --- | --- |
 | 1 | Environments repository template; generator from bank profile to Helm values for SBP-IH and SBP-O11y | Done |
 | 2 | Argo CD for each bank (generated Applications, projects, root), chart packaging, bootstrap for OCI | Done |
-| 3–10 | CLI, control plane, web console, Terraform runner, progressive rollout, other clouds, SBP-QA, DR drills | Not started |
+| 8 (AWS, Azure) | Each cloud's chart settings and first-time setup; Argo CD per cluster | Done; Google Cloud later in step 8 |
+| 3–7, 9, 10 | CLI, control plane, web console, Terraform runner, progressive rollout, SBP-QA, DR drills | Not started |
 
 ## What step 1 gives
 
@@ -27,7 +28,7 @@ Design: *SBP Deployment Services (SBP-DS) – Design v0.1*.
 
 ```bash
 pip install pyyaml
-python3 -m unittest discover -s tests -v                            # 39 tests
+python3 -m unittest discover -s tests -v                            # 55 tests
 python3 generator/generate.py template/sbp-env-template              # write generated/
 python3 generator/generate.py template/sbp-env-template --check      # CI: fail if out of date
 SBP_IH_REPO=../sutherland-banking-platform python3 -m unittest discover -s tests   # against the hub itself
@@ -35,7 +36,7 @@ SBP_IH_REPO=../sutherland-banking-platform python3 -m unittest discover -s tests
 
 ## What step 2 adds
 
-- **Argo CD objects per bank**, generated into `argocd/generated/`: one Application per environment (the hub's
+- **Argo CD objects per bank**, generated into `argocd/clusters/<cluster>/apps/` (step 8 moved them there from `argocd/generated/`): one Application per environment (the hub's
   packaged chart plus that environment's generated values), two projects that allow only this bank's
   repositories and namespaces, and a root Application that keeps all of them, itself included, in step with Git.
   Applications are generated rather than templated by an ApplicationSet, so each one shows in the pull request that
@@ -44,13 +45,23 @@ SBP_IH_REPO=../sutherland-banking-platform python3 -m unittest discover -s tests
   the hub's deploy workflow does. Argo CD cannot render the chart straight from Git: those files are copied in at
   packaging time.
 - **`bootstrap/bootstrap.sh`** (OCI): installs the External Secrets operator and Argo CD at pinned versions
-  (`bootstrap/versions.env`), applies `argocd/bootstrap/oci.yaml` (the OCI Vault store; Argo CD's Git and chart
+  (`bootstrap/versions.env`), applies the cluster's `bootstrap.yaml` (the vault store; Argo CD's Git and chart
   registry credentials, read from the vault) and the root Application. Asks for the context name before it acts.
 - **CI `argocd-kind`**: in a throwaway kind cluster, Argo CD installed as the bootstrap installs it syncs the
   template bank's dev and demo from Git and the packaged chart, the result is checked against the profile and
   release (market, bank code, image tag, modules, vault store, O11y rules and dashboards), and a change made by
   hand is put back. Pod health is not checked: the hub's images and its database, Kafka and Temporal are not in
   kind (the hub's own CI runs those).
+
+## What step 8 adds (AWS and Azure)
+
+- **Argo CD per cluster** (`argocd/clusters/<cluster>/`): the hub's Terraform builds one cluster per environment, so
+  each cluster's Argo CD deploys only its own environments. On OCI, environments may share a cluster.
+- **Each cloud's chart settings** in `env.yaml`, required and checked: on AWS the web host, certificates, WAF and the
+  card processor's ranges; on Azure the private IPs, tenant, the operator's identity and the Key Vault.
+- **Bootstrap on AWS and Azure**: the vault store through EKS Pod Identity or AKS workload identity, and chart
+  registry tokens minted by the operator (ECR, ACR), so no registry key is stored anywhere. Needs hub PR #46.
+- [docs/clouds.md](docs/clouds.md): the steps and prerequisites per cloud.
 
 ## What the generator refuses
 

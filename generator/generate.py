@@ -10,10 +10,15 @@ Reads, in an environments repository (sbp-env-<bank>):
 Writes, for every environment that is not marked planned:
   environments/<env>/generated/sbp-ih-values.yaml     values for the hub chart (deploy/helm/pbp)
   environments/<env>/generated/sbp-o11y-values.yaml   the O11y switches of the same chart
-and for the bank:
-  argocd/generated/          Argo CD: the bank's projects, one Application per environment, and the root
-                             Application that keeps them (and itself) in step with Git
-  argocd/bootstrap/oci.yaml  what the one-time bootstrap applies on OCI: the vault store and Argo CD's credentials
+and for each cluster (an environment's `cluster`, by default its own name: the hub's Terraform builds one per
+environment):
+  argocd/clusters/<cluster>/apps/     Argo CD for that cluster: its projects, one Application per environment in
+                                      it, and the root Application that keeps them (and itself) in step with Git
+  argocd/clusters/<cluster>/bootstrap.yaml
+                                      what the one-time bootstrap applies: the cloud vault store and Argo CD's
+                                      Git and chart registry credentials (OCI, AWS and Azure)
+  argocd/clusters/<cluster>/external-secrets-values.yaml
+                                      the External Secrets operator's Helm values (Azure: workload identity)
 
 Argo CD renders the hub's packaged chart with values-<cloud>.yaml from the chart, then the two generated files.
 
@@ -23,6 +28,7 @@ Argo CD renders the hub's packaged chart with values-<cloud>.yaml from the chart
 Standard library plus PyYAML. Secrets never enter these files: env.yaml may name addresses, never credentials.
 """
 import argparse
+import ipaddress
 import pathlib
 import re
 import sys
@@ -42,6 +48,14 @@ SECRET_STORES = {"oci": "oci-vault", "azure": "azure-key-vault", "aws": "aws-sec
 ENVIRONMENTS = ["dev", "demo", "prod", "dr"]
 PRODUCTION = ["prod", "dr"]
 SIZES = ["small", "standard"]
+CARD_MODULES = ["cards", "creditcards"]
+# The chart's own values-<cloud>.yaml holds placeholders for these: every environment must set them.
+REQUIRED_CONFIG = ["DB_HOST", "KAFKA_BOOTSTRAP", "REDIS_HOST", "KEYCLOAK_JWKS"]
+BOOTSTRAP_CLOUDS = ["oci", "aws", "azure"]          # Google Cloud: later in step 8
+GUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+HOSTNAME = re.compile(r"(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
+ESO = {"name": "external-secrets", "namespace": "external-secrets"}      # the operator's service account
+GENERATORS = "generators.external-secrets.io/v1alpha1"
 IN_CLUSTER = "https://kubernetes.default.svc"
 SEMVER = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")   # Helm chart versions: no leading zeros
 
@@ -135,9 +149,15 @@ def validate_env(e, name, profile, where):
     owned = sorted(k for k in config if k in ("PBP_MARKET", "PBP_BANK_CODE")
                    or k in [v[1] for v in PARTNERS.values()])
     need(not owned, where, f"config sets {owned}, which SBP-DS derives from the profile and partnerTargets")
-    if e["cloud"] == "oci":
-        need(isinstance((e.get("secrets") or {}).get("vaultId"), str), where,
-             "secrets.vaultId (the OCI Vault OCID) is required on OCI")
+    missing = [k for k in REQUIRED_CONFIG if not str(config.get(k) or "").strip()]
+    need(not missing, where, f"config needs {missing} (from terraform output and the identity provider): "
+                             "the chart's values for these are placeholders")
+    cluster = e.get("cluster", name)
+    need(isinstance(cluster, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", cluster), where,
+         "cluster must be lower-case letters, digits and hyphens")
+    validate_cloud(e, name, profile, where)
+    if "charts" in e:
+        validate_charts(e["charts"], where)
     if name in PRODUCTION:
         need(target == "live", where, "production and DR use the partners' live services")
         need(e["size"] == "standard", where, "production and DR use size standard")
@@ -149,6 +169,66 @@ def validate_env(e, name, profile, where):
          "live partner connectors are not built in SBP-IH yet; mark this environment 'planned: true' until they are")
     if profile["market"] in UPCOMING_MARKETS:
         need(target == "simulator", where, f"market '{profile['market']}' is upcoming: simulators only")
+
+
+def is_ipv4(v):
+    try:
+        return isinstance(v, str) and isinstance(ipaddress.ip_address(v), ipaddress.IPv4Address)
+    except ValueError:
+        return False
+
+
+def is_cidr(v):
+    try:
+        return isinstance(v, str) and "/" in v and bool(ipaddress.ip_network(v, strict=False))
+    except ValueError:
+        return False
+
+
+def validate_cloud(e, name, profile, where):
+    cloud = e["cloud"]
+    cards = any(m in CARD_MODULES for m in profile["modules"])
+    for other in ("aws", "azure"):
+        need(other == cloud or other not in e, where, f"an '{other}' block on a {cloud} environment")
+    ranges = e.get("ehiSourceRanges")
+    if ranges is not None:
+        need(cloud != "azure", where, "on Azure the Application Gateway from Terraform restricts the card entry; "
+                                      "leave ehiSourceRanges out")
+        need(isinstance(ranges, list) and ranges and all(is_cidr(r) for r in ranges), where,
+             "ehiSourceRanges must be a list of CIDRs (the card processor's egress ranges)")
+    if cloud == "oci":
+        need(isinstance((e.get("secrets") or {}).get("vaultId"), str), where,
+             "secrets.vaultId (the OCI Vault OCID) is required on OCI")
+    if cloud in ("aws", "azure"):
+        need(e.get("cluster", name) == name, where,
+             f"on {cloud}, a cluster holds one environment and is named after it: the hub's Terraform builds one "
+             "cluster per environment, and the secrets operator may read only pbp-<env>-* secrets")
+    if cloud == "aws":
+        a = e.get("aws") or {}
+        need(isinstance(a.get("webHost"), str) and HOSTNAME.fullmatch(a["webHost"]), where,
+             "aws.webHost must be the web app's host name")
+        need(str(a.get("webCertificateArn", "")).startswith("arn:aws:acm:"), where,
+             "aws.webCertificateArn must be an ACM certificate ARN")
+        need(str(a.get("wafAclArn", "")).startswith("arn:aws:wafv2:"), where,
+             "aws.wafAclArn must be a WAF web ACL ARN (terraform output waf_acl_arn)")
+        if cards:
+            need(str(a.get("ehiCertificateArn", "")).startswith("arn:aws:acm:"), where,
+                 "with a card module, aws.ehiCertificateArn (the card entry's ACM certificate) is required")
+            need(ranges, where, "with a card module on AWS, ehiSourceRanges is required: only the card processor's "
+                                "ranges may reach the card entry")
+        extra = sorted(set(a) - {"webHost", "webCertificateArn", "ehiCertificateArn", "wafAclArn"})
+        need(not extra, where, f"unknown aws settings {extra}")
+    if cloud == "azure":
+        z = e.get("azure") or {}
+        for k in ("webPrivateIp", "ehiPrivateIp"):
+            need(is_ipv4(z.get(k)), where, f"azure.{k} must be an IPv4 address (terraform var {k[:3]}_private_ip)")
+        for k in ("tenantId", "externalSecretsClientId"):
+            need(isinstance(z.get(k), str) and GUID.fullmatch(z[k]), where,
+                 f"azure.{k} must be a GUID (terraform output {'tenant_id' if k == 'tenantId' else 'external_secrets_client_id'})")
+        need(isinstance(z.get("keyVaultUri"), str) and re.fullmatch(r"https://[a-z0-9-]+\.vault\.azure\.net/?", z["keyVaultUri"]),
+             where, "azure.keyVaultUri must be the vault's https://<name>.vault.azure.net/ (terraform output key_vault_uri)")
+        extra = sorted(set(z) - {"webPrivateIp", "ehiPrivateIp", "tenantId", "externalSecretsClientId", "keyVaultUri"})
+        need(not extra, where, f"unknown azure settings {extra}")
 
 
 def validate_release(r, profile, where):
@@ -186,7 +266,7 @@ def ih_values(profile, env, release, hub_values_demo):
     externals = {"enabled": True, "secretStore": SECRET_STORES[env["cloud"]]}
     if env["cloud"] == "oci":
         externals["vaultId"] = env["secrets"]["vaultId"]
-    return {
+    values = {
         "cloud": env["cloud"],
         "env": env["environment"],
         "image": {"registry": env["registry"], "tag": release["products"]["sbp-ih"]["commit"]},
@@ -195,6 +275,13 @@ def ih_values(profile, env, release, hub_values_demo):
         "services": services,
         "externalSecrets": externals,
     }
+    if env["cloud"] == "aws":
+        values["aws"] = dict(env["aws"])
+    if env["cloud"] == "azure":
+        values["azure"] = {k: env["azure"][k] for k in ("webPrivateIp", "ehiPrivateIp")}
+    if env.get("ehiSourceRanges"):
+        values["ehiLoadBalancer"] = {"sourceRanges": list(env["ehiSourceRanges"])}
+    return values
 
 
 def o11y_values(profile, env):
@@ -215,7 +302,11 @@ def validate_settings(st, where="sbp-ds.yaml"):
     path = repo.get("path", ".")
     need(isinstance(path, str) and not path.startswith("/") and ".." not in path.split("/"), where,
          "envRepo.path must be relative, inside the repository")
-    charts = st.get("charts") or {}
+    validate_charts(st.get("charts"), where)
+
+
+def validate_charts(charts, where):
+    charts = charts or {}
     need(isinstance(charts.get("url"), str) and charts["url"], where,
          "charts.url is required: the registry holding the hub's packaged chart")
     need(isinstance(charts.get("oci"), bool), where, "charts.oci must be true (an OCI registry) or false")
@@ -223,6 +314,15 @@ def validate_settings(st, where="sbp-ds.yaml"):
         need("://" not in charts["url"], where, "with charts.oci, give charts.url without a scheme (Argo CD's form)")
     else:
         need(charts["url"].startswith(("https://", "http://")), where, "charts.url must be an http(s) Helm repository")
+
+
+def env_charts(settings, env):
+    """The chart registry this environment pulls from: its own (charts in env.yaml) or the bank's."""
+    return env.get("charts") or settings["charts"]
+
+
+def env_cluster(env):
+    return env.get("cluster") or env["environment"]
 
 
 def in_repo(settings, *parts):
@@ -251,10 +351,10 @@ def argocd_application(profile, settings, env, release):
                             "sbp.sutherland/sbp-ih-commit": release["products"]["sbp-ih"]["commit"]},
         },
         "spec": {
-            "project": f"sbp-{profile['bank']}",
+            "project": f"sbp-{profile['bank']}-{env_cluster(env)}",
             "destination": {"server": IN_CLUSTER, "namespace": env_namespace(env)},
             "sources": [
-                {"repoURL": settings["charts"]["url"], "chart": "pbp", "targetRevision": release["release"],
+                {"repoURL": env_charts(settings, env)["url"], "chart": "pbp", "targetRevision": release["release"],
                  "helm": {"releaseName": f"pbp-{name}", "valueFiles": value_files}},
                 {"repoURL": settings["envRepo"]["url"], "targetRevision": settings["envRepo"]["revision"],
                  "ref": "env"},
@@ -272,22 +372,24 @@ def env_namespace(env):
     return env.get("namespace") or f"pbp-{env['environment']}"
 
 
-def argocd_projects(profile, settings, envs):
+def argocd_projects(profile, settings, cluster, envs):
     bank = profile["bank"]
     return [
         {"apiVersion": "argoproj.io/v1alpha1", "kind": "AppProject",
-         "metadata": {"name": f"sbp-{bank}", "namespace": "argocd", "labels": labels(profile)},
+         "metadata": {"name": f"sbp-{bank}-{cluster}", "namespace": "argocd", "labels": labels(profile)},
          "spec": {
-             "description": f"SBP for {profile['name']}: the hub chart, from this bank's repositories only",
-             "sourceRepos": sorted({settings["charts"]["url"], settings["envRepo"]["url"]}),
+             "description": f"SBP for {profile['name']}, cluster {cluster}: the hub chart, from this bank's "
+                            "repositories only",
+             "sourceRepos": sorted({env_charts(settings, envs[0])["url"], settings["envRepo"]["url"]}),
              "destinations": [{"server": IN_CLUSTER, "namespace": env_namespace(e)} for e in envs],
              "clusterResourceWhitelist": [{"group": "", "kind": "Namespace"}],
              "orphanedResources": {"warn": True},
          }},
         {"apiVersion": "argoproj.io/v1alpha1", "kind": "AppProject",
-         "metadata": {"name": f"sbp-{bank}-root", "namespace": "argocd", "labels": labels(profile)},
+         "metadata": {"name": f"sbp-{bank}-{cluster}-root", "namespace": "argocd", "labels": labels(profile)},
          "spec": {
-             "description": f"SBP for {profile['name']}: Argo CD's own objects for this bank, from its environments repository",
+             "description": f"SBP for {profile['name']}, cluster {cluster}: Argo CD's own objects, from the "
+                            "environments repository",
              "sourceRepos": [settings["envRepo"]["url"]],
              "destinations": [{"server": IN_CLUSTER, "namespace": "argocd"}],
              "clusterResourceWhitelist": [],
@@ -297,55 +399,106 @@ def argocd_projects(profile, settings, envs):
     ]
 
 
-def argocd_root(profile, settings):
+def argocd_root(profile, settings, cluster):
     bank = profile["bank"]
     return {
         "apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
-        "metadata": {"name": f"{bank}-root", "namespace": "argocd", "labels": labels(profile)},
+        "metadata": {"name": f"{bank}-{cluster}-root", "namespace": "argocd", "labels": labels(profile)},
         "spec": {
-            "project": f"sbp-{bank}-root",
+            "project": f"sbp-{bank}-{cluster}-root",
             "destination": {"server": IN_CLUSTER, "namespace": "argocd"},
             "source": {"repoURL": settings["envRepo"]["url"], "targetRevision": settings["envRepo"]["revision"],
-                       "path": in_repo(settings, "argocd", "generated")},
+                       "path": in_repo(settings, "argocd", "clusters", cluster, "apps")},
             "syncPolicy": {"automated": {"prune": True, "selfHeal": True}},
         },
     }
 
 
-def oci_bootstrap(profile, settings, oci_envs):
-    vaults = {(e["secrets"]["vaultId"], e["region"]) for e in oci_envs}
-    need(len(vaults) == 1, "environments/*/env.yaml",
-         "environments in one cluster share one OCI Vault (one ClusterSecretStore); "
-         f"found {len(vaults)} vault and region pairs")
-    vault, region = vaults.pop()
-    repo_url = settings["envRepo"]["url"]
-    owner = repo_url.rstrip("/").rsplit("/", 1)[0]       # credentials for every repository of that owner
-    store = {"apiVersion": "external-secrets.io/v1", "kind": "ClusterSecretStore",
-             "metadata": {"name": "oci-vault", "labels": labels(profile)},
-             "spec": {"provider": {"oracle": {
-                 # Instance principal: the hub's infra/terraform/oci lets the worker nodes' dynamic group read the
-                 # vault. Moving to workload identity (only the operator's service account) needs a hub Terraform change.
-                 "vault": vault, "region": region, "principalType": "InstancePrincipal"}}}}
+def cluster_store(cloud, env):
+    """The ClusterSecretStore through which the cluster reads its cloud vault, with no key in the cluster."""
+    if cloud == "oci":
+        # Instance principal: the hub's infra/terraform/oci lets the worker nodes' dynamic group read the vault.
+        # Moving to workload identity (only the operator's service account) needs a hub Terraform change.
+        provider = {"oracle": {"vault": env["secrets"]["vaultId"], "region": env["region"],
+                               "principalType": "InstancePrincipal"}}
+    elif cloud == "aws":
+        # EKS Pod Identity: the hub's Terraform associates the operator's service account with a role that reads
+        # pbp-<env>-* secrets. No auth block: the operator uses that role.
+        provider = {"aws": {"service": "SecretsManager", "region": env["region"]}}
+    else:
+        z = env["azure"]
+        provider = {"azurekv": {"authType": "WorkloadIdentity", "vaultUrl": z["keyVaultUri"],
+                                "tenantId": z["tenantId"], "serviceAccountRef": dict(ESO)}}
+    return {"apiVersion": "external-secrets.io/v1", "kind": "ClusterSecretStore",
+            "metadata": {"name": SECRET_STORES[cloud]}, "spec": {"provider": provider}}
 
-    def argocd_secret(name, kind, data, keys):
+
+def registry_host(url):
+    return url.split("/", 1)[0]
+
+
+def cluster_bootstrap(profile, settings, cluster, envs):
+    cloud, env = envs[0]["cloud"], envs[0]
+    store = cluster_store(cloud, env)
+    store["metadata"]["labels"] = labels(profile)
+    owner = settings["envRepo"]["url"].rstrip("/").rsplit("/", 1)[0]     # credentials for every repository of that owner
+    prefix = f"pbp-{cluster}-sbp"
+
+    def from_vault(name, kind, data, keys):
         return {"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecret",
                 "metadata": {"name": name, "namespace": "argocd", "labels": labels(profile)},
                 "spec": {"refreshInterval": "1h",
-                         "secretStoreRef": {"kind": "ClusterSecretStore", "name": "oci-vault"},
+                         "secretStoreRef": {"kind": "ClusterSecretStore", "name": SECRET_STORES[cloud]},
                          "target": {"name": name, "template": {
                              "metadata": {"labels": {"argocd.argoproj.io/secret-type": kind}}, "data": data}},
                          "data": [{"secretKey": k, "remoteRef": {"key": v}} for k, v in keys.items()]}}
 
-    docs = [store, argocd_secret("sbp-git-credentials", "repo-creds",
-                                 {"type": "git", "url": owner, "username": "sbp-ds", "password": "{{ .token }}"},
-                                 {"token": "sbp-git-read-token"})]
-    charts = settings["charts"]
+    def from_generator(name, data, gen_kind, gen_name, refresh):
+        return {"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecret",
+                "metadata": {"name": name, "namespace": "argocd", "labels": labels(profile)},
+                "spec": {"refreshInterval": refresh,
+                         "target": {"name": name, "template": {
+                             "metadata": {"labels": {"argocd.argoproj.io/secret-type": "repository"}}, "data": data}},
+                         "dataFrom": [{"sourceRef": {"generatorRef": {
+                             "apiVersion": GENERATORS, "kind": gen_kind, "name": gen_name}}}]}}
+
+    docs = [store, from_vault("sbp-git-credentials", "repo-creds",
+                              {"type": "git", "url": owner, "username": "sbp-ds", "password": "{{ .token }}"},
+                              {"token": f"{prefix}-git-read-token"})]
+    charts = env_charts(settings, env)
     if charts["oci"]:
-        docs.append(argocd_secret("sbp-chart-credentials", "repository",
-                                  {"type": "helm", "name": "sbp-charts", "url": charts["url"], "enableOCI": "true",
-                                   "username": "{{ .username }}", "password": "{{ .password }}"},
-                                  {"username": "sbp-registry-username", "password": "sbp-registry-token"}))
+        repo_data = {"type": "helm", "name": "sbp-charts", "url": charts["url"], "enableOCI": "true",
+                     "username": "{{ .username }}", "password": "{{ .password }}"}
+        host = registry_host(charts["url"])
+        if cloud == "aws" and ".dkr.ecr." in host:
+            # Short-lived ECR tokens minted with the operator's Pod Identity role (ECR tokens last 12 hours).
+            docs += [{"apiVersion": GENERATORS, "kind": "ECRAuthorizationToken",
+                      "metadata": {"name": "sbp-ecr-token", "namespace": "argocd", "labels": labels(profile)},
+                      "spec": {"region": host.split(".")[3]}},
+                     from_generator("sbp-chart-credentials", repo_data, "ECRAuthorizationToken", "sbp-ecr-token", "6h")]
+        elif cloud == "azure" and host.endswith(".azurecr.io"):
+            # Short-lived ACR tokens through the operator's workload identity (AcrPull, hub Terraform).
+            docs += [{"apiVersion": GENERATORS, "kind": "ACRAccessToken",
+                      "metadata": {"name": "sbp-acr-token", "namespace": "argocd", "labels": labels(profile)},
+                      "spec": {"registry": host, "tenantId": env["azure"]["tenantId"],
+                               "auth": {"workloadIdentity": {"serviceAccountRef": dict(ESO)}}}},
+                     from_generator("sbp-chart-credentials", repo_data, "ACRAccessToken", "sbp-acr-token", "1h")]
+        else:
+            docs.append(from_vault("sbp-chart-credentials", "repository", repo_data,
+                                   {"username": f"{prefix}-registry-username", "password": f"{prefix}-registry-token"}))
     return docs
+
+
+def eso_values(cloud, env):
+    """Helm values for the External Secrets operator in this cluster."""
+    if cloud == "azure":
+        z = env["azure"]
+        return {"serviceAccount": {"name": ESO["name"], "annotations": {
+                    "azure.workload.identity/client-id": z["externalSecretsClientId"],
+                    "azure.workload.identity/tenant-id": z["tenantId"]}},
+                "podLabels": {"azure.workload.identity/use": "true"}}
+    # OCI: instance principal; AWS: Pod Identity association on this service account, from the hub's Terraform.
+    return {"serviceAccount": {"name": ESO["name"]}}
 
 
 def render_all(docs):
@@ -386,25 +539,40 @@ def plan(repo, hub_values_demo):
         gen = d / "generated"
         out[gen / "sbp-ih-values.yaml"] = render(ih_values(profile, env, rel, hub_values_demo))
         out[gen / "sbp-o11y-values.yaml"] = render(o11y_values(profile, env))
-        out[repo / "argocd" / "generated" / f"app-{d.name}-sbp-ih.yaml"] = render_all(
-            [argocd_application(profile, settings, env, rel)])
         deployed.append(env)
         if "sbp-qa" in (rel.get("products") or {}):
             notes.append(f"{d.name}: sbp-qa version recorded; deployed once the QA team provides its chart")
     if "prod" in releases and "dr" in releases:
         need(releases["prod"] == releases["dr"], "environments/dr/release.yaml",
              "production and DR must hold the same release, so failover never lands on an older version")
-    namespaces = [env_namespace(e) for e in deployed]
-    need(len(set(namespaces)) == len(namespaces), "environments/*/env.yaml",
-         "two environments in one cluster need different namespaces")
-    out[repo / "argocd" / "generated" / "projects.yaml"] = render_all(argocd_projects(profile, settings, deployed))
-    out[repo / "argocd" / "generated" / "root.yaml"] = render_all([argocd_root(profile, settings)])
-    oci = [e for e in deployed if e["cloud"] == "oci"]
-    if oci:
-        out[repo / "argocd" / "bootstrap" / "oci.yaml"] = render_all(oci_bootstrap(profile, settings, oci))
-    others = sorted({e["cloud"] for e in deployed} - {"oci"})
-    if others:
-        notes.append(f"bootstrap for {', '.join(others)} comes in step 8; values and Applications are generated")
+    clusters = {}
+    for e in deployed:
+        clusters.setdefault(env_cluster(e), []).append(e)
+    for cluster, envs in sorted(clusters.items()):
+        where = f"environments/*/env.yaml (cluster {cluster})"
+        need(len({e["cloud"] for e in envs}) == 1, where, "a cluster's environments must be on one cloud")
+        need(len({e["region"] for e in envs}) == 1, where, "a cluster's environments must be in one region")
+        need(len({str(env_charts(settings, e)) for e in envs}) == 1, where,
+             "a cluster's environments must pull the chart from one registry")
+        if envs[0]["cloud"] == "oci":
+            need(len({e["secrets"]["vaultId"] for e in envs}) == 1, where,
+                 "environments in one cluster share one OCI Vault (one ClusterSecretStore)")
+        namespaces = [env_namespace(e) for e in envs]
+        need(len(set(namespaces)) == len(namespaces), where, "two environments in one cluster need different namespaces")
+        base = repo / "argocd" / "clusters" / cluster
+        for e in envs:
+            out[base / "apps" / f"app-{e['environment']}-sbp-ih.yaml"] = render_all(
+                [argocd_application(profile, settings, e, releases[e["environment"]] if e["environment"] in releases
+                                    else load(repo / "environments" / e["environment"] / "release.yaml"))])
+        out[base / "apps" / "projects.yaml"] = render_all(argocd_projects(profile, settings, cluster, envs))
+        out[base / "apps" / "root.yaml"] = render_all([argocd_root(profile, settings, cluster)])
+        cloud = envs[0]["cloud"]
+        if cloud in BOOTSTRAP_CLOUDS:
+            out[base / "bootstrap.yaml"] = render_all(cluster_bootstrap(profile, settings, cluster, envs))
+            out[base / "external-secrets-values.yaml"] = render(eso_values(cloud, envs[0]))
+        else:
+            notes.append(f"cluster {cluster}: bootstrap for {cloud} comes later in step 8; values and "
+                         "Applications are generated")
     return out, notes
 
 
@@ -428,8 +596,9 @@ def main(argv=None):
     stale = []
     repo = pathlib.Path(a.repo)
     produced = {p.resolve() for p in out}
-    for folder in [repo / "argocd" / "generated", repo / "argocd" / "bootstrap", *repo.glob("environments/*/generated")]:
-        for f in sorted(folder.glob("*.yaml")) if folder.is_dir() else []:
+    candidates = sorted([*repo.glob("argocd/**/*.yaml"), *repo.glob("environments/*/generated/*.yaml")])
+    for f in candidates:
+        if True:
             if f.resolve() not in produced:
                 if a.check:
                     stale.append(f"{f} (no longer generated: delete it)")

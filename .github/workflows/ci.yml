@@ -124,7 +124,8 @@ jobs:
           PY
           python3 generator/generate.py "$RUNNER_TEMP/env"
           # No Kafka Connect in kind, so no outbox connector to register: drop the hub's post-sync Job here only.
-          for f in "$RUNNER_TEMP"/env/argocd/generated/app-*.yaml; do
+          apps="$RUNNER_TEMP/env/argocd/clusters/nonprod/apps"
+          for f in "$apps"/app-*.yaml; do
             python3 - "$f" <<'PY'
           import sys, yaml
           docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
@@ -134,7 +135,7 @@ jobs:
           PY
           done
           # The root Application is left out: it would follow the committed settings, not this run's.
-          kubectl apply -f "$RUNNER_TEMP/env/argocd/generated/projects.yaml" $(printf -- '-f %s ' "$RUNNER_TEMP"/env/argocd/generated/app-*.yaml)
+          kubectl apply -f "$apps/projects.yaml" $(printf -- '-f %s ' "$apps"/app-*.yaml)
       - if: steps.token.outputs.present == 'true'
         name: Argo CD syncs dev and demo; prod and DR stay planned
         run: |
