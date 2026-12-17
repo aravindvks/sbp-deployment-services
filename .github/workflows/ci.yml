@@ -125,7 +125,7 @@ jobs:
         env:
           REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          cp -r "$TEMPLATE" "$RUNNER_TEMP/env"
+          mkdir -p "$RUNNER_TEMP/env" && cp -R "$TEMPLATE/." "$RUNNER_TEMP/env/"
           python3 - <<PY
           import yaml
           p = "$RUNNER_TEMP/env/sbp-ds.yaml"
@@ -147,7 +147,9 @@ jobs:
           PY
           done
           # The root Application is left out: it would follow the committed settings, not this run's.
-          kubectl apply -f "$apps/projects.yaml" $(printf -- '-f %s ' "$apps"/app-*.yaml)
+          files=(-f "$apps/projects.yaml")
+          for f in "$apps"/app-*.yaml; do files+=(-f "$f"); done
+          kubectl apply "${files[@]}"
           # The cluster add-ons are not deployed in kind (no cloud database), but the cluster checks them against
           # Argo CD's and External Secrets' schemas: every Application, value and manifest SBP-DS generates.
           for ns in temporal pbp-dev pbp-demo; do kubectl create namespace $ns --dry-run=client -o yaml | kubectl apply -f -; done
@@ -155,7 +157,7 @@ jobs:
       - if: steps.token.outputs.present == 'true'
         name: Argo CD syncs dev and demo; prod and DR stay planned
         run: |
-          for i in $(seq 1 60); do
+          for _ in $(seq 1 60); do
             s=$(kubectl -n argocd get applications -l sbp.sutherland/bank=sample-bank-uk \
                 -o jsonpath='{range .items[*]}{.metadata.name}={.status.sync.status} {end}')
             echo "$s"
@@ -163,8 +165,8 @@ jobs:
             sleep 10
           done
           [[ -n "${ok:-}" ]] || { kubectl -n argocd get applications -o yaml; exit 1; }
-          ! kubectl -n argocd get application sample-bank-uk-prod-sbp-ih 2>/dev/null
-          ! kubectl -n argocd get application sample-bank-uk-dr-sbp-ih 2>/dev/null
+          if kubectl -n argocd get application sample-bank-uk-prod-sbp-ih 2>/dev/null; then exit 1; fi
+          if kubectl -n argocd get application sample-bank-uk-dr-sbp-ih 2>/dev/null; then exit 1; fi
       - if: steps.token.outputs.present == 'true'
         name: What Argo CD deployed matches the bank profile and release
         run: |
@@ -182,7 +184,7 @@ jobs:
             # O11y: scraping on, and the packaged files arrived (alert and SLO rules, every dashboard in the hub)
             test "$(kubectl -n $ns get podmonitor -o name | wc -l)" -ge 1
             kubectl -n $ns get prometheusrule pbp-alerts pbp-slos
-            test "$(kubectl -n $ns get cm -l grafana_dashboard=1 -o name | wc -l)" -eq "$(ls hub/infra/observability/grafana/dashboards/*.json | wc -l)"
+            test "$(kubectl -n $ns get cm -l grafana_dashboard=1 -o name | wc -l)" -eq "$(find hub/infra/observability/grafana/dashboards -maxdepth 1 -name '*.json' | wc -l)"
           done
       - if: steps.token.outputs.present == 'true'
         name: A change made by hand in the cluster is put back from Git
