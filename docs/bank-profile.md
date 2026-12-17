@@ -44,6 +44,8 @@ and says why.
 | `gcp` | `webHost`, `ehiHost` with a card module, `staticIpName`, `certificateName`, `securityPolicy`, `sslPolicy`, `projectId`, `clusterName`, `externalSecretsServiceAccount` | Google Cloud only; see [clouds.md](clouds.md) |
 | `ehiSourceRanges` | The card processor's egress CIDRs, for the card entry | required on AWS with a card module; not on Azure or Google Cloud |
 | `charts` | This environment's chart registry, in place of `sbp-ds.yaml`'s | same rules; one per cluster |
+| `ci` | Who the release workflow pushes images and the chart as: AWS `awsRoleArn`; Azure `azureClientId`, `azureSubscriptionId`; Google Cloud `gcpWorkloadIdentityProvider`, `gcpServiceAccount` | identifiers from the hub's Terraform (`release_github_repository`), never credentials; needed to release on AWS, Azure and Google Cloud; not on OCI (secrets `OCIR_USERNAME`, `OCIR_TOKEN`); see [release.md](release.md) |
+| `web` | `identityUrl`, `grafanaUrl`: the sign-in and Grafana addresses built into the web image | default the dev port-forwards (`http://localhost:8180`, `:3001`); https in production and DR; equal for environments sharing a registry |
 | `approvers`, `changeWindows` | Production gates | two or more approvers for production and DR; windows used from step 4 |
 
 ## environments/&lt;env&gt;/release.yaml (kind: Release)

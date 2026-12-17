@@ -1,0 +1,99 @@
+# SBP Deployment Services: release, promote or roll back one environment.
+#
+# Run it from the Actions tab, the SBP-DS CLI or the control plane. It builds and pushes only what the environment's
+# registry is missing (images for this bank's market and modules, the hub chart), writes release.yaml and the
+# generated files, and opens a pull request. Merging the pull request is the deployment: Argo CD picks it up.
+#
+#   release:   environment + release + hub_commit
+#   promote:   environment + from_environment       (the release the other environment runs)
+#   roll back: environment + an earlier release and its hub_commit (nothing is rebuilt if it is still there)
+#
+# Repository secrets: SBP_DS_READ_TOKEN (read sbp-deployment-services), SBP_IH_READ_TOKEN (read the hub, only to
+# build), on OCI OCIR_USERNAME and OCIR_TOKEN. Optional SBP_RELEASE_TOKEN (contents and pull requests: write on
+# this repository): with it the pull request runs the check workflow; without it, the repository setting
+# "Allow GitHub Actions to create and approve pull requests" must be on.
+# AWS, Azure and Google Cloud push with OIDC through env.yaml `ci` (hub Terraform: release_github_repository).
+name: release
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to release to
+        required: true
+        type: choice
+        options: [dev, demo, prod, dr]
+      release:
+        description: Hub chart version, like 2026.12.2 (empty when promoting)
+        required: false
+      hub_commit:
+        description: Hub commit SHA (empty when promoting)
+        required: false
+      from_environment:
+        description: Promote what this environment runs (instead of release and hub_commit)
+        required: false
+      requested_by:
+        description: Who asked (filled in by the CLI and the control plane)
+        required: false
+permissions:
+  contents: write
+  pull-requests: write
+  id-token: write
+concurrency:
+  group: release-${{ inputs.environment }}
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          token: ${{ secrets.SBP_RELEASE_TOKEN || github.token }}
+      - uses: actions/checkout@v5
+        with:
+          repository: aravindvks/sbp-deployment-services
+          path: .sbp-ds
+          token: ${{ secrets.SBP_DS_READ_TOKEN }}
+      - id: release
+        uses: ./.sbp-ds/actions/release
+        with:
+          environment: ${{ inputs.environment }}
+          release: ${{ inputs.release }}
+          commit: ${{ inputs.hub_commit }}
+          from-environment: ${{ inputs.from_environment }}
+          hub-token: ${{ secrets.SBP_IH_READ_TOKEN }}
+          oci-username: ${{ secrets.OCIR_USERNAME }}
+          oci-token: ${{ secrets.OCIR_TOKEN }}
+      - name: Open the release pull request
+        if: steps.release.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.SBP_RELEASE_TOKEN || github.token }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          FROM: ${{ inputs.from_environment }}
+          RELEASE: ${{ steps.release.outputs.release }}
+          COMMIT: ${{ steps.release.outputs.commit }}
+          BUILT: ${{ steps.release.outputs.built }}
+          REQUESTED_BY: ${{ inputs.requested_by || github.actor }}
+        run: |
+          set -euo pipefail
+          branch="sbp-release/$ENVIRONMENT/$RELEASE-$GITHUB_RUN_ID"
+          git config user.name "sbp-ds release"
+          git config user.email "sbp-ds-release@users.noreply.github.com"
+          git switch -c "$branch"
+          git add environments argocd
+          what="Release $RELEASE to $ENVIRONMENT"; [[ -n "$FROM" ]] && what="Promote $RELEASE from $FROM to $ENVIRONMENT"
+          git commit -q -m "$what" -m "Hub commit $COMMIT. Requested by $REQUESTED_BY. Run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          git push -q origin "$branch"
+          body=$(printf '%s\n' \
+            "$what (hub commit \`$COMMIT\`)." "" \
+            "- Requested by: $REQUESTED_BY" \
+            "- Images and chart pushed in this run: $BUILT (false: already in the registry)" \
+            "- Release run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" "" \
+            "Merging deploys it: Argo CD syncs \`$ENVIRONMENT\` from main. Roll back by reverting this pull request.")
+          gh pr create --base main --head "$branch" --title "$what" --body "$body" \
+            --label "sbp-release" --label "env:$ENVIRONMENT" 2>/dev/null \
+            || gh pr create --base main --head "$branch" --title "$what" --body "$body"
+      - if: steps.release.outputs.changed != 'true'
+        run: echo "::notice::$ENVIRONMENT already runs this release; nothing to change"
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}

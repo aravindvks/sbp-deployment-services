@@ -5,7 +5,7 @@
 #   scripts/package-hub-chart.sh <hub checkout at the release commit> <release, e.g. 2026.12.1> <out dir>
 #
 # Then push it to the bank's registry, for example:  helm push <out dir>/pbp-<release>.tgz oci://<registry>/sbp-charts
-# (Step 4's `sbp-ds release create` does both, and signs it.)
+# (SBP-DS's release workflow, actions/release, does both for any cloud.)
 set -euo pipefail
 hub=${1:?hub checkout}; version=${2:?release}; out=${3:?out dir}
 [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "release must be like 2026.12.1" >&2; exit 2; }
