@@ -1,0 +1,11 @@
+# Mounted next to the control plane (SPRING_CONFIG_ADDITIONAL_LOCATION=file:/config/). Addresses only: the GitHub
+# and Argo CD tokens come from environment variables filled from the vault.
+sbp-ds:
+  banks:
+    - id: sample-bank-uk                               # bank-profile.yaml bank
+      repository: aravindvks/sbp-env-sample-bank-uk    # its environments repository
+      branch: main
+      workflow: release.yml
+      argocd:                                          # optional: live sync and health in status
+        url: https://argocd.sbp-dev.internal
+        token: ${SBP_DS_ARGOCD_TOKEN_SAMPLE_BANK_UK:}  # read-only account token (applications, get)

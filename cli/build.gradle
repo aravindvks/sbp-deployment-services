@@ -1,0 +1,18 @@
+// sbp-ds: the SBP Deployment Services command line. A client of the control plane; JDK only, plus core.
+//   ./gradlew :cli:installDist  ->  cli/build/install/sbp-ds/bin/sbp-ds
+apply plugin: 'application'
+
+dependencies {
+    implementation project(':core')
+}
+
+application {
+    mainClass = 'com.sutherland.sbp.ds.cli.Main'
+    applicationName = 'sbp-ds'
+}
+
+tasks.named('compileJava') { options.compilerArgs << '-Werror' }
+
+tasks.named('jar') {
+    manifest { attributes 'Main-Class': 'com.sutherland.sbp.ds.cli.Main' }
+}

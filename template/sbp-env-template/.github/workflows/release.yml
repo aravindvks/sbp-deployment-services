@@ -34,6 +34,9 @@ on:
       requested_by:
         description: Who asked (filled in by the CLI and the control plane)
         required: false
+      request_id:
+        description: The control plane's request ID (filled in by the control plane)
+        required: false
 permissions:
   contents: write
   pull-requests: write
@@ -74,6 +77,7 @@ jobs:
           COMMIT: ${{ steps.release.outputs.commit }}
           BUILT: ${{ steps.release.outputs.built }}
           REQUESTED_BY: ${{ inputs.requested_by || github.actor }}
+          REQUEST_ID: ${{ inputs.request_id }}
         run: |
           set -euo pipefail
           branch="sbp-release/$ENVIRONMENT/$RELEASE-$GITHUB_RUN_ID"
@@ -88,7 +92,8 @@ jobs:
             "$what (hub commit \`$COMMIT\`)." "" \
             "- Requested by: $REQUESTED_BY" \
             "- Images and chart pushed in this run: $BUILT (false: already in the registry)" \
-            "- Release run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" "" \
+            "- Release run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            ${REQUEST_ID:+"- SBP-DS request: $REQUEST_ID"} "" \
             "Merging deploys it: Argo CD syncs \`$ENVIRONMENT\` from main. Roll back by reverting this pull request.")
           gh pr create --base main --head "$branch" --title "$what" --body "$body" \
             --label "sbp-release" --label "env:$ENVIRONMENT" 2>/dev/null \

@@ -14,7 +14,23 @@ Design: *SBP Deployment Services (SBP-DS) – Design v0.1*.
 | 2 | Argo CD for each bank (generated Applications, projects, root), chart packaging, bootstrap for OCI | Done |
 | 8 | AWS, Azure and Google Cloud: each cloud's chart settings and first-time setup; Argo CD per cluster | Done (Google Cloud needs hub PR #47) |
 | 4 (part) | Release workflow: build and push only what an environment's registry lacks, then a release pull request; promote and roll back the same way | Done (OIDC push on AWS, Azure, Google Cloud needs hub PR #49) |
-| 3–7, 9, 10 | CLI, control plane (approvals, change windows, audit), web console, Terraform runner, progressive rollout, SBP-QA, DR drills | Not started |
+| 3, 4 | CLI (`sbp-ds`) and control plane: requests, gates (approvers, four eyes, change windows), merges, audit trail | Done, not yet run against real GitHub ([docs/control-plane.md](docs/control-plane.md)) |
+| 5–7, 9, 10 | Web console, Terraform runner, progressive rollout, SBP-QA, DR drills | Not started |
+
+## Layout
+
+| Path | What | Language |
+| --- | --- | --- |
+| `generator/` | bank profile to Helm values and Argo CD files; release planner | Python (PyYAML) |
+| `actions/release/` | the release workflow's steps | GitHub Actions |
+| `core/` | the gates: approvals, change windows, release pull requests | Java 21, JDK only |
+| `control-plane/` | requests, approvals, merges, audit; GitHub and Argo CD | Java 21, Spring Boot 3.3, PostgreSQL 16 |
+| `cli/` | `sbp-ds`, the command line | Java 21, JDK only |
+| `template/sbp-env-template/` | each bank's environments repository | YAML |
+
+```bash
+./gradlew build                     # core, control plane (needs Docker for its PostgreSQL tests), CLI
+```
 
 ## The release workflow (step 4, first part)
 

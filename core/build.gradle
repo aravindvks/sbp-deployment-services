@@ -1,0 +1,4 @@
+// The gates, with no dependencies beyond the JDK: the control plane enforces them, the CLI shows them.
+apply plugin: 'java-library'
+
+tasks.named('compileJava') { options.compilerArgs << '-Werror' }
