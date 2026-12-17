@@ -18,6 +18,8 @@ AWS, Azure and Google Cloud each environment is its own cluster. On OCI, environ
 1. **Infrastructure.** In the hub repository, `infra/terraform/<cloud>`: `terraform plan`, review the plan and its
    cost, a named approval, then `apply`. Then the cloud runbook's manual items (`docs/runbooks/0x-<cloud>.md`,
    last section).
+   On AWS, the hub's Terraform also sets cluster access (`cluster_admin_arns`), the Load Balancer Controller's role and,
+   with `route53_zone_id`, the ACM certificates (hub PR #48).
 2. **Secrets in the vault.** The hub's service secrets (common runbook, section 5) and, for Argo CD,
    `pbp-<cluster>-sbp-git-read-token`: a read-only token on the bank's repositories. On OCI only, also
    `pbp-<cluster>-sbp-registry-username` and `-token` for the chart registry.
@@ -29,14 +31,16 @@ AWS, Azure and Google Cloud each environment is its own cluster. On OCI, environ
    `python3 <sbp-deployment-services>/generator/generate.py .` and commit.
 5. **Bootstrap.** `bootstrap/bootstrap.sh --env-repo <checkout> --cluster <name> --context <kube context>`. It
    prints the cloud's prerequisites and asks for the context name before it changes anything.
-6. **Check.** `kubectl -n argocd get applications,externalsecrets`: the environment's Application is Synced and
-   Healthy, the ExternalSecrets are synced. Then the hub's checks: runbook section 8, the smoke test and
+6. **Check.** `kubectl -n argocd get applications,externalsecrets`: the add-on Applications (database setup,
+   Temporal, the observability stack, the Load Balancer Controller on AWS) and then the environment's Application are
+   Synced and Healthy, the ExternalSecrets are synced. No add-on is installed by hand. Then the hub's checks: runbook section 8, the smoke test and
    `scripts/demo-trace-payment.sh`.
 
 ## AWS (`cloud: aws`)
 
-Before the bootstrap: hub PR #46 or later applied (the operator's ECR token rights and the `sbp-charts/pbp`
-repository); the AWS Load Balancer Controller (runbook 03, section 9); ACM certificates.
+Before the bootstrap: hub PRs #46 and #48 or later applied (the operator's ECR token rights, the `sbp-charts/pbp`
+repository, the Load Balancer Controller's role, cluster access and, with `route53_zone_id`, the ACM certificates). SBP-DS
+installs the controller itself.
 
 ```yaml
 cloud: aws
@@ -53,6 +57,8 @@ aws:
   webCertificateArn: arn:aws:acm:...           # the web host's certificate
   ehiCertificateArn: arn:aws:acm:...           # with a card module: the card entry's certificate
   wafAclArn: arn:aws:wafv2:...                 # terraform output waf_acl_arn
+  clusterName: pbp-dev                         # terraform output cluster_name (Load Balancer Controller)
+  vpcId: vpc-...                               # terraform output vpc_id (Load Balancer Controller)
 ehiSourceRanges: [203.0.113.0/24]              # with a card module: the card processor's egress ranges
 ```
 

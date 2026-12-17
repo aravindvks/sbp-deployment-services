@@ -64,8 +64,8 @@ def cloud_env(cloud, name="dev", **over):
     e.pop("cluster", None)
     e["cloud"] = cloud
     if cloud == "aws":
-        e.update(region="eu-west-2", registry="111122223333.dkr.ecr.eu-west-2.amazonaws.com/pbp", aws=dict(AWS),
-                 ehiSourceRanges=["203.0.113.0/24"])
+        e.update(region="eu-west-2", registry="111122223333.dkr.ecr.eu-west-2.amazonaws.com/pbp",
+                 aws=dict(AWS, clusterName="pbp-dev", vpcId="vpc-0abc123"), ehiSourceRanges=["203.0.113.0/24"])
         e.pop("secrets")
     if cloud == "azure":
         e.update(region="uksouth", registry="pbpdevabc123.azurecr.io/pbp", azure=dict(AZURE))
@@ -99,7 +99,9 @@ class Repo:
 
     def plan(self, everything=False):
         """Generated values files by path (and, with everything, every file as a list of documents)."""
-        out, notes = g.plan(self.dir, yaml.safe_load(HUB_DEMO.read_text()))
+        out, notes = g.plan(self.dir, yaml.safe_load(HUB_DEMO.read_text()),
+                            yaml.safe_load((HUB_VALUES.parent.parent.parent.parent / "infra/observability/otel-collector.yaml").read_text())
+                            if HUB else None)
         files = {str(p.relative_to(self.dir)): [d for d in yaml.safe_load_all(t) if d] for p, t in out.items()}
         if everything:
             return files, notes
@@ -168,7 +170,7 @@ class ArgoCD(unittest.TestCase):
 
     def test_projects_allow_only_this_banks_sources_and_namespaces(self):
         files, _ = self.files(envs=self.two())
-        bank, root = files[f"{NONPROD}/apps/projects.yaml"]
+        bank, root, platform = files[f"{NONPROD}/apps/projects.yaml"]
         self.assertEqual(sorted(d["namespace"] for d in bank["spec"]["destinations"]), ["pbp-demo", "pbp-dev"])
         self.assertEqual(len(bank["spec"]["sourceRepos"]), 2)
         self.assertEqual(bank["spec"]["clusterResourceWhitelist"], [{"group": "", "kind": "Namespace"}])
@@ -399,6 +401,98 @@ class Clouds(unittest.TestCase):
     def test_gcp_refuses_source_ranges(self):
         self.refused("Cloud Armor", cloud_env("gcp", ehiSourceRanges=["203.0.113.0/24"]))
 
+class Addons(unittest.TestCase):
+    def files(self, envs, prof=None):
+        with Repo(prof, envs) as repo:
+            return repo.plan(everything=True)[0]
+
+    def apps(self, files, cluster):
+        return {a["metadata"]["labels"]["sbp.sutherland/addon"]: a for a in files[f"argocd/clusters/{cluster}/apps/addons.yaml"]}
+
+    def test_aws_cluster_gets_every_addon_pinned_and_ordered(self):
+        apps = self.apps(self.files({"dev": (cloud_env("aws"), release())}), "dev")
+        self.assertEqual(set(apps), {"aws-load-balancer-controller", "temporal", "platform-setup", "kube-prometheus-stack",
+                                     "tempo", "loki", "promtail", "otel-collector"})
+        for name, app in apps.items():
+            src = app["spec"]["source"]
+            if name != "platform-setup":
+                self.assertEqual(src["targetRevision"], g.ADDON_CHARTS[name][2])       # pinned
+            self.assertEqual(app["spec"]["project"], "sbp-sample-bank-uk-dev-platform")
+        wave = lambda n: int(apps[n]["metadata"]["annotations"]["argocd.argoproj.io/sync-wave"])
+        self.assertLess(wave("platform-setup"), wave("temporal"))
+        self.assertLess(wave("kube-prometheus-stack"), wave("otel-collector"))
+        self.assertLess(max(wave(n) for n in apps), 0)                                  # all before the hub (wave 0)
+        lbc = apps["aws-load-balancer-controller"]["spec"]["source"]["helm"]["valuesObject"]
+        self.assertEqual((lbc["clusterName"], lbc["vpcId"], lbc["region"]), ("pbp-dev", "vpc-0abc123", "eu-west-2"))
+
+    def test_temporal_creates_its_databases_and_a_namespace_per_environment(self):
+        apps = self.apps(self.files({"dev": (env(), release()), "demo": (env("demo"), release())}), "nonprod")
+        t = apps["temporal"]
+        self.assertEqual((t["spec"]["destination"]["namespace"], t["spec"]["source"]["helm"]["releaseName"]),
+                         ("temporal", "temporal"))                                       # temporal-frontend.temporal
+        cfg = t["spec"]["source"]["helm"]["valuesObject"]["server"]["config"]
+        default = cfg["persistence"]["datastores"]["default"]["sql"]
+        self.assertTrue(default["createDatabase"] and default["manageSchema"])
+        self.assertEqual(default["connectAddr"], "10.20.20.10:5432")
+        self.assertEqual(default["existingSecret"], "db-demo")      # the cluster's first environment by name
+        self.assertEqual(cfg["persistence"]["datastores"]["visibility"]["sql"]["databaseName"], "temporal_visibility")
+        self.assertEqual([n["name"] for n in cfg["namespaces"]["namespace"]], ["pbp-demo", "pbp-dev"])
+
+    def test_database_setup_job_per_environment_with_the_clouds_grant(self):
+        for cloud, grant in g.REPLICATION_SQL.items():
+            with self.subTest(cloud=cloud):
+                files = self.files({"dev": (cloud_env(cloud), release())})
+                secret, job = files["argocd/clusters/dev/platform/setup.yaml"]
+                self.assertEqual(secret["spec"]["data"][0]["remoteRef"]["key"], "pbp-dev-db-password")
+                self.assertEqual(secret["spec"]["secretStoreRef"]["name"], g.SECRET_STORES[cloud])
+                cmd = job["spec"]["template"]["spec"]["containers"][0]["command"]
+                self.assertIn(grant, cmd)
+                self.assertIn("sslmode=require", cmd[1])
+                self.assertEqual(job["metadata"]["annotations"]["argocd.argoproj.io/hook"], "Sync")
+
+    def test_o11y_stack_uses_the_hubs_collector_config_and_dashboard_ids(self):
+        apps = self.apps(self.files({"dev": (env(), release())}), "nonprod")
+        otel = apps["otel-collector"]["spec"]["source"]["helm"]["valuesObject"]
+        self.assertEqual(otel["fullnameOverride"], "otel-collector")       # the hub sends to otel-collector.observability
+        self.assertIn("tail_sampling", otel["config"]["processors"])
+        kps = apps["kube-prometheus-stack"]["spec"]["source"]["helm"]["valuesObject"]
+        self.assertEqual({d["uid"] for d in kps["grafana"]["additionalDataSources"]}, {"tempo", "loki"})
+
+    def test_cloud_native_o11y_skips_the_in_cluster_stack(self):
+        apps = self.apps(self.files({"dev": (env(), release())}, prof=profile(o11y={"backend": "cloud-native"})), "nonprod")
+        self.assertNotIn("kube-prometheus-stack", apps)
+        self.assertIn("temporal", apps)
+
+    def test_addons_can_be_turned_off(self):
+        e = cloud_env("aws", addons={"temporal": False, "o11yStack": False, "loadBalancerController": False})
+        del e["aws"]["clusterName"], e["aws"]["vpcId"]
+        files = self.files({"dev": (e, release())})
+        self.assertNotIn("argocd/clusters/dev/apps/addons.yaml", files)
+        self.assertNotIn("argocd/clusters/dev/platform/setup.yaml", files)
+        self.assertEqual(len(files["argocd/clusters/dev/apps/projects.yaml"]), 2)
+
+    def test_addon_settings_are_checked(self):
+        for e, fragment in [(cloud_env("oci", addons={"vault": True}), "addons takes"),
+                            (cloud_env("oci", addons={"loadBalancerController": True}), "is for AWS")]:
+            with self.subTest(fragment=fragment), Repo(envs={"dev": (e, release())}) as repo:
+                with self.assertRaises(g.ProfileError) as ctx:
+                    repo.plan()
+                self.assertIn(fragment, str(ctx.exception))
+        e = cloud_env("aws")
+        del e["aws"]["vpcId"]
+        with Repo(envs={"dev": (e, release())}) as repo:
+            with self.assertRaises(g.ProfileError) as ctx:
+                repo.plan()
+        self.assertIn("vpc_id", str(ctx.exception))
+
+    def test_platform_project_allows_the_addon_charts_only(self):
+        files = self.files({"dev": (cloud_env("aws"), release())})
+        platform = files["argocd/clusters/dev/apps/projects.yaml"][2]
+        self.assertEqual(set(platform["spec"]["sourceRepos"]),
+                         {r for r, _, _ in g.ADDON_CHARTS.values()} | {"https://github.com/aravindvks/sbp-env-sample-bank-uk"})
+        self.assertEqual({d["namespace"] for d in platform["spec"]["destinations"]}, {"kube-system", "temporal", "observability"})
+
+
 class ParityWithHubCI(unittest.TestCase):
     def test_five_test_banks_get_the_modules_ci_deploys(self):
         banks = hub_ci()["e2e"]["strategy"]["matrix"]["include"]
@@ -485,9 +579,11 @@ class Rules(unittest.TestCase):
     def test_template_generates_dev_and_demo_and_skips_planned(self):
         out, notes = g.plan(TEMPLATE, yaml.safe_load(HUB_DEMO.read_text()))
         self.assertEqual(sorted(str(p.relative_to(TEMPLATE)) for p in out), [
+            f"{NONPROD}/apps/addons.yaml",
             f"{NONPROD}/apps/app-demo-sbp-ih.yaml", f"{NONPROD}/apps/app-dev-sbp-ih.yaml",
             f"{NONPROD}/apps/projects.yaml", f"{NONPROD}/apps/root.yaml",
             f"{NONPROD}/bootstrap.yaml", f"{NONPROD}/external-secrets-values.yaml",
+            f"{NONPROD}/platform/setup.yaml",
             "environments/demo/generated/sbp-ih-values.yaml", "environments/demo/generated/sbp-o11y-values.yaml",
             "environments/dev/generated/sbp-ih-values.yaml", "environments/dev/generated/sbp-o11y-values.yaml"])
         self.assertIn("prod: planned, nothing generated", notes)

@@ -28,7 +28,7 @@ Design: *SBP Deployment Services (SBP-DS) – Design v0.1*.
 
 ```bash
 pip install pyyaml
-python3 -m unittest discover -s tests -v                            # 58 tests
+python3 -m unittest discover -s tests -v                            # 66 tests
 python3 generator/generate.py template/sbp-env-template              # write generated/
 python3 generator/generate.py template/sbp-env-template --check      # CI: fail if out of date
 SBP_IH_REPO=../sutherland-banking-platform python3 -m unittest discover -s tests   # against the hub itself
@@ -63,6 +63,22 @@ SBP_IH_REPO=../sutherland-banking-platform python3 -m unittest discover -s tests
   GKE Workload Identity, and chart registry tokens minted by the operator (ECR, ACR, Artifact Registry), so no
   registry key is stored anywhere. Needs hub PRs #46 and #47.
 - [docs/clouds.md](docs/clouds.md): the steps and prerequisites per cloud.
+
+## Cluster add-ons (fewer manual steps)
+
+Each cluster's root Application also brings up what the hub needs beside it, as Argo CD Applications at pinned chart
+versions (`ADDON_CHARTS` in the generator), in order, before the hub:
+
+| Wave | Add-on | Chart |
+| --- | --- | --- |
+| -3 | Database setup: replication for the outbox relay, per environment (the cloud's SQL), from the vault's password | raw manifests in `argocd/clusters/<cluster>/platform/` |
+| -2 | AWS Load Balancer Controller (AWS) | `aws-load-balancer-controller` 3.8.0 |
+| -2 | Prometheus, Grafana and the Prometheus Operator | `kube-prometheus-stack` 96.5.0 |
+| -1 | Temporal, creating its own databases and schema, one namespace per environment | `temporal` 1.9.0 |
+| -1 | Tempo, Loki, Promtail, and the OpenTelemetry Collector with the hub's configuration | `tempo` 3.2.2, `loki` 7.7.0, `promtail` 6.17.1, `opentelemetry-collector` 0.185.0 |
+
+Defaults: Temporal always; the observability stack with the open-source O11y backend; the Load Balancer Controller on
+AWS. `addons:` in `env.yaml` turns any of them off (a bank with its own Temporal or monitoring).
 
 ## What the generator refuses
 

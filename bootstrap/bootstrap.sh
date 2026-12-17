@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # One-time bootstrap of one cluster of a bank, on OCI (OKE), AWS (EKS), Azure (AKS) or Google Cloud (GKE): the External Secrets
 # operator, Argo CD, the cloud vault store and Argo CD's Git and chart registry credentials, then the cluster's
-# root Application. From then on Argo CD keeps the cluster in step with the bank's environments repository;
-# nothing pushes to the cluster again.
+# root Application. From then on Argo CD keeps the cluster in step with the bank's environments repository,
+# including the cluster add-ons (Load Balancer Controller on AWS, Temporal, the observability stack); nothing
+# pushes to the cluster again.
 #
 #   bootstrap/bootstrap.sh --env-repo <checkout of sbp-env-<bank>> --cluster <name> --context <kube context> [--yes]
 #
@@ -35,7 +36,7 @@ case $cloud in
              echo "  - in the vault: pbp-$cluster-sbp-git-read-token, and pbp-$cluster-sbp-registry-username/-token" ;;
   aws-secrets-manager) echo "  - the Pod Identity association external-secrets/external-secrets, with ECR token rights (infra/terraform/aws)"
              echo "  - in Secrets Manager: pbp-$cluster-sbp-git-read-token"
-             echo "  - the AWS Load Balancer Controller (runbook 03, section 9)" ;;
+             echo "  - the Load Balancer Controller's role and Pod Identity (infra/terraform/aws, hub PR #48 or later)" ;;
   azure-key-vault) echo "  - the federated identity for external-secrets/external-secrets, with AcrPull (infra/terraform/azure)"
              echo "  - AKS workload identity enabled; in Key Vault: pbp-$cluster-sbp-git-read-token" ;;
   gcp-secret-manager) echo "  - GKE Workload Identity, and the external-secrets service account bound to its Google account (infra/terraform/gcp)"
