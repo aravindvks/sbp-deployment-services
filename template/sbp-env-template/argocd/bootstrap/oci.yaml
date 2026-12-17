@@ -12,10 +12,7 @@ spec:
     oracle:
       vault: ocid1.vault.oc1.uk-london-1.REPLACE
       region: uk-london-1
-      principalType: Workload
-      serviceAccountRef:
-        name: external-secrets
-        namespace: external-secrets
+      principalType: InstancePrincipal
 ---
 apiVersion: external-secrets.io/v1
 kind: ExternalSecret

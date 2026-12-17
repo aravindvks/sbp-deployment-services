@@ -5,8 +5,8 @@
 #
 #   bootstrap/bootstrap.sh --env-repo <checkout of sbp-env-<bank>> --context <kube context> [--yes]
 #
-# Before: the cluster from the hub's infra/terraform/oci, an OCI workload-identity policy letting the service
-# account external-secrets/external-secrets read the vault's secrets, and in the vault: sbp-git-read-token
+# Before: the cluster from the hub's infra/terraform/oci (its policy lets the worker nodes read the vault's secrets,
+# so the operator authenticates as instance principal), and in the vault: sbp-git-read-token
 # (read-only access to the bank's repositories) and, for an OCI chart registry, sbp-registry-username and
 # sbp-registry-token. Step 6's Terraform runner will run this after an approval; until then a named engineer runs it.
 set -euo pipefail

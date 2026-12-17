@@ -136,7 +136,7 @@ class ArgoCD(unittest.TestCase):
         files, _ = self.files()
         store, git, chart = files["argocd/bootstrap/oci.yaml"]
         self.assertEqual(store["kind"], "ClusterSecretStore")
-        self.assertEqual(store["spec"]["provider"]["oracle"]["principalType"], "Workload")
+        self.assertEqual(store["spec"]["provider"]["oracle"]["principalType"], "InstancePrincipal")
         for es in (git, chart):
             self.assertEqual(es["apiVersion"], "external-secrets.io/v1")
             self.assertTrue(all(d["remoteRef"]["key"].startswith("sbp-") for d in es["spec"]["data"]))

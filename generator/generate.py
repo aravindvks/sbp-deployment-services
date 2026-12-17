@@ -323,8 +323,9 @@ def oci_bootstrap(profile, settings, oci_envs):
     store = {"apiVersion": "external-secrets.io/v1", "kind": "ClusterSecretStore",
              "metadata": {"name": "oci-vault", "labels": labels(profile)},
              "spec": {"provider": {"oracle": {
-                 "vault": vault, "region": region, "principalType": "Workload",
-                 "serviceAccountRef": {"name": "external-secrets", "namespace": "external-secrets"}}}}}
+                 # Instance principal: the hub's infra/terraform/oci lets the worker nodes' dynamic group read the
+                 # vault. Moving to workload identity (only the operator's service account) needs a hub Terraform change.
+                 "vault": vault, "region": region, "principalType": "InstancePrincipal"}}}}
 
     def argocd_secret(name, kind, data, keys):
         return {"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecret",
