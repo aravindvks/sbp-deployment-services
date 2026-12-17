@@ -1,0 +1,4 @@
+# Argo CD for one bank, in the bank's own cluster. Sign-in through the bank's or Sutherland's identity provider
+# (configs.cm oidc.config) is added per bank with the web console (step 5); until then, the admin user only.
+dex:
+  enabled: false

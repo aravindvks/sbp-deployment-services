@@ -19,7 +19,7 @@ externalSecrets:
   vaultId: ocid1.vault.oc1.uk-london-1.REPLACE
 image:
   registry: uk-london-1.ocir.io/NAMESPACE/pbp
-  tag: 428ff9729835b9d5637b1e0f0917669b5b5bd88d
+  tag: 7f1328ad592d81f315bef78612fbca08e2d8114a
 modules:
 - onboarding
 - payments

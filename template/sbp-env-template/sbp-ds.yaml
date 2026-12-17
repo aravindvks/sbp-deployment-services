@@ -1,0 +1,12 @@
+# Where Argo CD finds this repository and the hub's packaged chart. One file per bank.
+apiVersion: sbp.sutherland/v1
+kind: DeploymentSettings
+envRepo:
+  url: https://github.com/aravindvks/sbp-env-sample-bank-uk   # this repository
+  revision: main                                            # Argo CD follows this branch
+  path: "."                                                 # where bank-profile.yaml sits in it
+charts:
+  # The hub chart, packaged per release with its O11y rules and dashboards (scripts/package-hub-chart.sh) and
+  # pushed to the bank's own registry. OCI Registry here; Argo CD's form has no oci:// prefix.
+  url: uk-london-1.ocir.io/NAMESPACE/sbp-charts
+  oci: true
