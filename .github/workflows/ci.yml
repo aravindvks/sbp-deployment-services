@@ -1,0 +1,44 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  generator:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install pyyaml==6.0.2
+      - name: Tests (rules, and parity with the hub's CI test banks and markets)
+        run: python3 -m unittest discover -s tests -v
+      - name: The template's generated values are committed and current
+        run: python3 generator/generate.py template/sbp-env-template --check
+
+  # Renders the hub chart with the generated values, as Argo CD will. Needs read access to the hub repository:
+  # a fine-grained token in the secret SBP_IH_READ_TOKEN. Without it the job says so and passes.
+  helm-render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - id: token
+        run: echo "present=${{ secrets.SBP_IH_READ_TOKEN != '' }}" >> "$GITHUB_OUTPUT"
+      - if: steps.token.outputs.present != 'true'
+        run: echo "::notice::SBP_IH_READ_TOKEN not set; hub chart render skipped"
+      - if: steps.token.outputs.present == 'true'
+        uses: actions/checkout@v5
+        with:
+          repository: aravindvks/sutherland-banking-platform
+          path: hub
+          token: ${{ secrets.SBP_IH_READ_TOKEN }}
+      - if: steps.token.outputs.present == 'true'
+        uses: azure/setup-helm@v4
+      - if: steps.token.outputs.present == 'true'
+        name: Tests against the hub itself, then render each environment
+        run: |
+          pip install pyyaml==6.0.2
+          SBP_IH_REPO=hub python3 -m unittest discover -s tests
+          for d in template/sbp-env-template/environments/*/generated; do
+            echo "== $d"
+            helm template pbp hub/deploy/helm/pbp -f "$d/sbp-ih-values.yaml" -f "$d/sbp-o11y-values.yaml" > /tmp/out.yaml
+            grep -c '^kind: Deployment' /tmp/out.yaml
+          done

@@ -1,0 +1,15 @@
+# The bank, written once. SBP-DS reads it to deploy; SBP-QA and SBP-O11y read the same file.
+apiVersion: sbp.sutherland/v1
+kind: BankProfile
+bank: sample-bank-uk                 # names this repository: sbp-env-sample-bank-uk
+name: Sample Bank UK
+market: uk                           # built: uk. Upcoming (simulators only): us, co, jm, ae
+bankCode: "200001"                   # quoted: leading zeros matter (a UK sort code here)
+modules: [onboarding, payments, compliance, cards, creditcards, recon]   # first three always on
+partners:                            # who serves each role; each environment picks simulator, sandbox or live
+  core: finastra-essence
+  kyc: atfinity
+  cards: thredd                      # needed with cards or creditcards
+  credit: to-be-chosen               # needed with creditcards; bureau and decision engine not chosen yet
+o11y:
+  backend: open-source               # or cloud-native (OCI APM, Google Managed Prometheus) on request

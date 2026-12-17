@@ -1,0 +1,161 @@
+# Sutherland Banking Platform. One chart for every cloud; these defaults are the OCI (OKE) cell.
+# AWS: add -f values-aws.yaml; Azure: add -f values-azure.yaml (addresses from that cloud's Terraform outputs).
+# One release per environment: helm upgrade --install pbp-dev . -f values-<cloud>.yaml
+
+# oci | aws | azure: picks the load balancer annotations and the public entry (templates/_cloud.tpl).
+cloud: oci
+
+image:
+  registry: uk-london-1.ocir.io/NAMESPACE/pbp   # from terraform output "registry"
+  tag: latest                                   # the release pipeline sets the git SHA
+  pullSecret: ocir                              # docker-registry secret for OCIR
+
+env: dev
+
+# Shared, non-secret settings (ConfigMap). Secrets come from the Secret named below,
+# filled from OCI Vault (see externalSecrets).
+config:
+  DB_HOST: "10.20.20.10"                        # terraform output postgres_endpoint
+  DB_NAME: pbp
+  SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE: "10"   # per pod; size the managed database's connection limit to pods x 10
+  KAFKA_BOOTSTRAP: "cell-1.streaming.uk-london-1.oci.oraclecloud.com:9092"  # terraform output kafka_bootstrap
+  SPRING_KAFKA_PROPERTIES_SECURITY_PROTOCOL: SASL_SSL
+  SPRING_KAFKA_PROPERTIES_SASL_MECHANISM: PLAIN
+  REDIS_HOST: "pbp-dev-cache.redis.uk-london-1.oci.oraclecloud.com"          # terraform output cache_endpoint
+  SPRING_DATA_REDIS_SSL_ENABLED: "true"
+  TEMPORAL_TARGET: "temporal-frontend.temporal:7233"
+  EVENTS_MODE: outbox
+  AUTH_ENABLED: "true"
+  KEYCLOAK_JWKS: "https://idcs-xxxx.identity.oraclecloud.com/admin/v1/SigningCert/jwk"  # Identity Domains JWKS
+  ESSENCE_MODE: simulator                       # sandbox once the Finastra connector is built
+  THREDD_MODE: simulator
+  ATFINITY_MODE: simulator
+  MAPPING_URL: http://mapping-service:8082
+  ESSENCE_ADAPTER_URL: http://essence-adapter:8084
+  ATFINITY_ADAPTER_URL: http://atfinity-adapter:8086
+  THREDD_ADAPTER_URL: http://thredd-adapter:8085
+  ORCHESTRATOR_URL: http://orchestrator:8081
+  EHI_URL: http://ehi-responder:8083
+  RECON_URL: http://recon-service:8087
+  CREDIT_ADAPTER_URL: http://credit-adapter:8089
+  CREDIT_BASE_URL: http://vendor-simulator:8090/credit/v1
+  CREDIT_MODE: simulator                        # sandbox once the bureau and decision engine are chosen
+  SIM_THREDD_WEBHOOK_URL: http://thredd-adapter:8085/hooks/thredd
+  ESSENCE_BASE_URL: http://vendor-simulator:8090/essence/v1
+  THREDD_BASE_URL: http://vendor-simulator:8090/thredd/v1
+  ATFINITY_BASE_URL: http://vendor-simulator:8090/atfinity/v1
+  SIM_ESSENCE_WEBHOOK_URL: http://essence-adapter:8084/hooks/finastra
+  SIM_ATFINITY_WEBHOOK_URL: http://atfinity-adapter:8086/hooks/atfinity
+  SIM_THREDD_EHI_URL: http://ehi-responder:8083/ehi/v1/messages
+  JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=75"
+  # Observability (LLD section 15): traces to the in-cluster OpenTelemetry Collector, 10% sampled at source.
+  # Once that collector runs infra/observability/otel-collector.yaml (collector/README.md, "On Kubernetes"),
+  # set this to "1.0": the collector then keeps every failed or slow trace and PBP_TRACE_KEEP_PERCENT of the rest.
+  OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector.observability:4318"
+  PBP_TRACE_SAMPLING: "0.1"
+
+# Keys expected in the Secret: DB_USER, DB_PASSWORD, WEBHOOK_SECRET, SPRING_KAFKA_PROPERTIES_SASL_JAAS_CONFIG,
+# PBP_FIELD_ENCRYPTION_KEYS (kid:base64 of a 32-byte key; encrypts identity numbers at sign-up)
+secretName: pbp-secrets
+
+externalSecrets:
+  enabled: false            # true: External Secrets Operator syncs the Secret from OCI Vault
+  vaultId: ""
+  secretStore: oci-vault
+  extraKeys: []             # more secret keys for one cloud (values-gcp.yaml: the Redis CA certificate)
+
+# Module switches (phase A of the Next Version Roadmap): the modules this bank runs. Keep it the same as the list the
+# images were built with (./gradlew -Pmodules=...); the deploy workflow passes one list to both. Without creditcards
+# the credit-adapter is not deployed; without recon, the recon-service; without either card module (cards,
+# creditcards), the thredd-adapter, the ehi-responder and the EHI load balancer. Onboarding, payments and compliance
+# are always on.
+modules: [onboarding, payments, compliance, cards, creditcards, recon]
+
+# Replicas, resources and scaling from LLD section 13.
+services:
+  bff:              { port: 8080, min: 2, max: 6,  cpu: 500m, memory: 1Gi, scaleCpu: 70 }
+  orchestrator:     { port: 8081, min: 2, max: 8,  cpu: "1",  memory: 2Gi, scaleCpu: 70 }
+  mapping-service:  { port: 8082, min: 2, max: 4,  cpu: 500m, memory: 1Gi, scaleCpu: 70 }
+  ehi-responder:    { port: 8083, min: 3, max: 10, cpu: "1",  memory: 2Gi, scaleCpu: 60, spreadRequired: true }
+  essence-adapter:  { port: 8084, min: 3, max: 8,  cpu: "1",  memory: 2Gi, scaleCpu: 60 }
+  thredd-adapter:   { port: 8085, min: 2, max: 4,  cpu: 500m, memory: 1Gi, scaleCpu: 70 }
+  atfinity-adapter: { port: 8086, min: 2, max: 4,  cpu: 500m, memory: 1Gi, scaleCpu: 70 }
+  recon-service:    { port: 8087, min: 1, max: 1,  cpu: "1",  memory: 2Gi }
+  credit-adapter:   { port: 8089, min: 2, max: 4,  cpu: 500m, memory: 1Gi, scaleCpu: 70 }
+  vendor-simulator: { port: 8090, min: 1, max: 2,  cpu: 500m, memory: 1Gi, enabled: true }  # dev and demo only
+  web:              { port: 80,   min: 2, max: 6,  cpu: 250m, memory: 256Mi, scaleCpu: 70, probePath: / }
+
+# Thredd's EHI calls arrive on their own load balancer (not API Gateway), TLS, Thredd IPs only.
+ehiLoadBalancer:
+  enabled: true
+  tlsSecret: ehi-tls                     # certificate for the EHI host name registered with Thredd
+  sourceRanges: []                       # Thredd egress CIDRs (terraform var thredd_ehi_source_cidrs)
+  shapeMinMbps: "10"
+  shapeMaxMbps: "100"
+
+# API Gateway forwards to the web app (which proxies /v1 to the BFF) on a private load balancer.
+webInternalLoadBalancer: true
+
+# AWS only (values-aws.yaml): ALB Ingress for the web app and the NLB for Thredd's EHI calls.
+aws:
+  webHost: ""
+  webCertificateArn: ""      # ACM certificate for webHost
+  ehiCertificateArn: ""      # ACM certificate for the EHI host name registered with Thredd
+  wafAclArn: ""              # terraform output waf_acl_arn
+
+# Azure only (values-azure.yaml): fixed private IPs the Application Gateway forwards to (terraform vars).
+azure:
+  webPrivateIp: ""
+  ehiPrivateIp: ""
+
+# GCP only (values-gcp.yaml): names of what infra/terraform/gcp creates for the GKE Ingress (terraform outputs).
+gcp:
+  webHost: ""
+  ehiHost: ""
+  staticIpName: ""           # terraform output web_ip_name
+  certificateName: ""        # terraform output certificate_name (Google-managed, web and EHI host names)
+  securityPolicy: ""         # terraform output security_policy_name (Cloud Armor)
+  sslPolicy: ""              # terraform output ssl_policy_name
+
+# Topic creation Job, for Kafka services without Terraform topics (MSK). Off on OCI and Azure, where
+# Terraform creates the streams / event hubs.
+kafkaTopics:
+  enabled: false
+  image: apache/kafka:3.8.0
+  replicationFactor: 3
+  topics:
+    payment-commands:    { partitions: 12, retentionMs: 604800000 }
+    onboarding-commands: { partitions: 6,  retentionMs: 604800000 }
+    card-commands:       { partitions: 6,  retentionMs: 604800000 }
+    customer-commands:   { partitions: 6,  retentionMs: 604800000 }
+    kyc-events:          { partitions: 6,  retentionMs: 2592000000 }
+    card-events:         { partitions: 12, retentionMs: 2592000000 }
+    payment-events:      { partitions: 12, retentionMs: 2592000000 }
+    onboarding-events:   { partitions: 6,  retentionMs: 2592000000 }
+    mapping-events:      { partitions: 6,  retentionMs: -1, cleanup: compact }
+
+# Kafka Connect with Debezium relays the outbox tables (LLD section 9).
+connect:
+  enabled: true
+  image: quay.io/debezium/connect:2.7.3.Final
+  # OCI: the Streaming Connect configuration's OCID (terraform output connect_harness_id). Kafka Connect then keeps its
+  # state in "<OCID>-config", "-offset" and "-status". Empty (AWS, Azure, local): pbp-connect-configs, -offsets, -statuses.
+  ociConnectHarnessId: ""
+  # Registers the Debezium outbox connector after every install or upgrade (a Helm hook Job), so no manual step.
+  registerOutbox: true
+  registerImage: curlimages/curl:8.10.1
+  outboxTables: bff.outbox,orchestration.outbox,mapping.outbox,ehi.outbox
+
+# Observability (LLD section 15). Needs kube-prometheus-stack (with the Grafana dashboard sidecar), Tempo,
+# Loki and the OpenTelemetry Collector in the "observability" namespace; the collector exports to Tempo and,
+# when ociApm.enabled, also to OCI APM (endpoint and data key from terraform outputs apm_*).
+observability:
+  enabled: false
+  prometheusRelease: kube-prometheus-stack
+  ociApm:
+    enabled: false
+  # Google Cloud's own monitoring: Google Managed Prometheus scrapes the services and runs the alert and SLO rules
+  # (templates/observability-gmp.yaml); the journey dashboard is deployed by infra/terraform/gcp.
+  googleManagedPrometheus:
+    enabled: false
+
