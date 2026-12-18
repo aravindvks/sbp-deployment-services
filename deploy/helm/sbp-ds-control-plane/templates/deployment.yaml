@@ -14,7 +14,7 @@ spec:
       labels:
         {{- include "sbpds.labels" . | nindent 8 }}
       annotations:
-        checksum/banks: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        checksum/banks: {{ toJson .Values.banks | sha256sum }}
     spec:
       securityContext:
         runAsNonRoot: true
