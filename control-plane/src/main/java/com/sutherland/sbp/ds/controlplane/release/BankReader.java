@@ -25,6 +25,11 @@ public class BankReader {
                                    List<String> approvers, List<String> changeWindows, ArgoCdClient.AppStatus argocd) {
     }
 
+    /** A cluster (the hub Terraform's `env`), the environments in it, and its last approved infrastructure plan. */
+    public record ClusterState(String name, String cloud, List<String> environments, boolean infrastructure,
+                               Map<String, Object> approvedPlan) {
+    }
+
     /** A release an environment ran, from the history of its release.yaml. */
     public record HistoryEntry(String release, String commit, String gitCommit, String message, String author, Instant at) {
     }
@@ -54,6 +59,59 @@ public class BankReader {
             out.add(new EnvironmentState(env, rules.cloud(), rules.planned(), release, commit, rules.approvers(),
                     rules.windows().stream().map(ChangeWindow::toString).toList(), status));
         }
+        return out;
+    }
+
+    public List<ClusterState> clusters(Bank bank) {
+        Map<String, List<String>> members = new java.util.TreeMap<>();
+        Map<String, String> clouds = new java.util.HashMap<>();
+        for (String env : github.folders(bank.repository(), "environments", bank.branch())) {
+            Map<?, ?> e = optionalYaml(bank, "environments/" + env + "/env.yaml", bank.branch());
+            if (e == null || !EnvironmentRules.ENVIRONMENTS.contains(env)) {
+                continue;
+            }
+            String cluster = clusterOf(env, e);
+            members.computeIfAbsent(cluster, k -> new ArrayList<>()).add(env);
+            clouds.put(cluster, String.valueOf(e.get("cloud")));
+        }
+        List<ClusterState> out = new ArrayList<>();
+        for (Map.Entry<String, List<String>> m : members.entrySet()) {
+            String c = m.getKey();
+            boolean infra = github.file(bank.repository(), "infra/" + c + "/infrastructure.yaml", bank.branch()).isPresent();
+            Map<String, Object> plan = github.file(bank.repository(), "infra/" + c + "/plan.json", bank.branch())
+                    .map(BankReader::planSummary).orElse(null);
+            out.add(new ClusterState(c, clouds.get(c), m.getValue(), infra, plan));
+        }
+        return out;
+    }
+
+    /** The gates of every environment in a cluster (planned ones too), for its infrastructure plans. */
+    public List<EnvironmentRules> infraRules(Bank bank, String cluster) {
+        List<EnvironmentRules> out = new ArrayList<>();
+        for (String env : github.folders(bank.repository(), "environments", bank.branch())) {
+            Map<?, ?> e = optionalYaml(bank, "environments/" + env + "/env.yaml", bank.branch());
+            if (e != null && EnvironmentRules.ENVIRONMENTS.contains(env) && clusterOf(env, e).equals(cluster)) {
+                out.add(rules(bank, env));
+            }
+        }
+        if (out.isEmpty()) {
+            throw new ApiException(HttpStatus.NOT_FOUND, bank.id() + " has no environment in cluster " + cluster);
+        }
+        return out;
+    }
+
+    private static String clusterOf(String env, Map<?, ?> e) {
+        Object c = e.get("cluster");
+        return c == null ? env : String.valueOf(c);
+    }
+
+    /** The approved plan's counts and fingerprint (plan.json holds no values). */
+    private static Map<String, Object> planSummary(String json) {
+        Map<String, Object> s = com.sutherland.sbp.ds.core.Json.object(json);
+        Map<String, Object> out = new java.util.LinkedHashMap<>();
+        out.put("counts", s.get("counts"));
+        out.put("fingerprint", s.get("fingerprint"));
+        out.put("protected", s.get("protected"));
         return out;
     }
 

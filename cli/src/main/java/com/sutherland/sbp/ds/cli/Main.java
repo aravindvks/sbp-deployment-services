@@ -30,7 +30,9 @@ public final class Main {
               sbp-ds release <bank> <env> --release V --commit SHA    build what is missing, open the release pull request
               sbp-ds promote <bank> <from-env> <to-env>               the release <from-env> runs, to <to-env>
               sbp-ds rollback <bank> <env> --to V                     an earlier release (from history)
-              sbp-ds pending <bank>                                   release pull requests and what each still needs
+              sbp-ds clusters <bank>                                  clusters, their environments and last approved plan
+              sbp-ds plan-infra <bank> <cluster>                      run the Terraform runner's plan; opens a pull request
+              sbp-ds pending <bank>                                   release and infrastructure pull requests, and what each needs
               sbp-ds approve <bank> <pr> [--comment TEXT]             approve; merges (deploys) when the gates allow
               sbp-ds reject <bank> <pr> --reason TEXT
               sbp-ds merge <bank> <pr>                                merge an approved release once its window opens
@@ -108,6 +110,8 @@ public final class Main {
                 result = api.post(bank(a, 3) + "/environments/" + Api.seg(a.arg(2, "env")) + "/releases", Map.of("rollbackTo", to));
             }
             case "pending" -> result = api.get(bank(a, 2) + "/pulls");
+            case "clusters" -> result = api.get(bank(a, 2) + "/clusters");
+            case "plan-infra" -> result = api.post(bank(a, 3) + "/clusters/" + Api.seg(a.arg(2, "cluster")) + "/infra-plans", Map.of());
             case "approve" -> {
                 Map<String, Object> body = new LinkedHashMap<>();
                 if (a.option("comment") != null) {

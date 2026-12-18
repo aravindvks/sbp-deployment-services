@@ -1,0 +1,132 @@
+# SBP Deployment Services: the Terraform runner (step 6).
+#
+#   plan  (run from SBP-DS, the CLI or the Actions tab): plans the cluster's hub Terraform and opens a pull request
+#         with infra/<cluster>/plan.json, the summary a person approves (no values, no secrets).
+#   apply (merging that pull request): plans again and applies only if the plan is exactly the approved one.
+# SBP-DS merges an infrastructure pull request only after a named approval that is not the requester's, and two
+# when the plan deletes or replaces data or platform resources. Nothing is applied any other way.
+#
+# Repository secrets: SBP_DS_READ_TOKEN, SBP_IH_READ_TOKEN, TF_<CLUSTER>_<VARIABLE> for the module's secret
+# variables, and on OCI OCI_<CLUSTER>_{USER,TENANCY,FINGERPRINT,KEY} and TF_<CLUSTER>_STATE_{ACCESS,SECRET}_KEY.
+# AWS, Azure and Google Cloud sign in with OIDC as infra/<cluster>/infrastructure.yaml `runner` says.
+name: terraform
+on:
+  workflow_dispatch:
+    inputs:
+      cluster:
+        description: Cluster to plan (infra/<cluster>/)
+        required: true
+      requested_by:
+        description: Who asked (filled in by SBP-DS)
+        required: false
+      request_id:
+        description: The control plane's request ID (filled in by SBP-DS)
+        required: false
+  push:
+    branches: [main]
+    paths: ['infra/*/plan.json']
+permissions:
+  contents: write
+  pull-requests: write
+  id-token: write
+jobs:
+  plan:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    concurrency:
+      group: terraform-${{ inputs.cluster }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          token: ${{ secrets.SBP_RELEASE_TOKEN || github.token }}
+      - uses: actions/checkout@v5
+        with:
+          repository: aravindvks/sbp-deployment-services
+          path: .sbp-ds
+          token: ${{ secrets.SBP_DS_READ_TOKEN }}
+      - id: tf
+        uses: ./.sbp-ds/actions/terraform
+        with:
+          mode: plan
+          cluster: ${{ inputs.cluster }}
+          hub-token: ${{ secrets.SBP_IH_READ_TOKEN }}
+          secrets: ${{ toJSON(secrets) }}
+      - name: Open the plan's pull request
+        env:
+          GH_TOKEN: ${{ secrets.SBP_RELEASE_TOKEN || github.token }}
+          CLUSTER: ${{ inputs.cluster }}
+          REQUESTED_BY: ${{ inputs.requested_by || github.actor }}
+          REQUEST_ID: ${{ inputs.request_id }}
+          DESTROYS: ${{ steps.tf.outputs.destroys }}
+          PROTECTED: ${{ steps.tf.outputs.protected }}
+          SUMMARY: ${{ steps.tf.outputs.markdown }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- "infra/$CLUSTER/plan.json" && [[ -f "infra/$CLUSTER/plan.json" ]]; then
+            echo "::notice::the plan is the one already approved for $CLUSTER; nothing to open"
+            exit 0
+          fi
+          branch="sbp-infra/$CLUSTER/$GITHUB_RUN_ID"
+          git config user.name "sbp-ds terraform"
+          git config user.email "sbp-ds-terraform@users.noreply.github.com"
+          git switch -c "$branch"
+          git add "infra/$CLUSTER/plan.json"
+          git commit -q -m "Infrastructure plan for $CLUSTER" -m "Requested by $REQUESTED_BY. Run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          git push -q origin "$branch"
+          {
+            cat "$SUMMARY"
+            echo
+            echo "- Requested by: $REQUESTED_BY"
+            echo "- Deletes or replaces: $DESTROYS"
+            echo "- Protected deletes or replaces: $PROTECTED"
+            echo "- Plan run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            [[ -n "$REQUEST_ID" ]] && echo "- SBP-DS request: $REQUEST_ID"
+            echo
+            echo "Merging applies exactly this plan; if the infrastructure changed meanwhile, the apply stops and a new plan is needed."
+          } > "$RUNNER_TEMP/body.md"
+          gh pr create --base main --head "$branch" --title "Infrastructure plan for $CLUSTER" --body-file "$RUNNER_TEMP/body.md"
+
+  changed:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    outputs:
+      clusters: ${{ steps.find.outputs.clusters }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+      - id: find
+        run: |
+          set -euo pipefail
+          clusters=$(git diff --name-only HEAD^ HEAD -- 'infra/*/plan.json' | cut -d/ -f2 | sort -u \
+            | python3 -c 'import json,sys; print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))')
+          echo "clusters=$clusters" >> "$GITHUB_OUTPUT"
+          echo "approved plans merged for: $clusters"
+
+  apply:
+    needs: changed
+    if: needs.changed.outputs.clusters != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        cluster: ${{ fromJSON(needs.changed.outputs.clusters) }}
+    concurrency:
+      group: terraform-${{ matrix.cluster }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: aravindvks/sbp-deployment-services
+          path: .sbp-ds
+          token: ${{ secrets.SBP_DS_READ_TOKEN }}
+      - uses: ./.sbp-ds/actions/terraform
+        with:
+          mode: apply
+          cluster: ${{ matrix.cluster }}
+          hub-token: ${{ secrets.SBP_IH_READ_TOKEN }}
+          secrets: ${{ toJSON(secrets) }}

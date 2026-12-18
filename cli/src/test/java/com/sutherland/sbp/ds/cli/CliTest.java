@@ -74,6 +74,12 @@ class CliTest {
                             "commit", "79c4b190843406c33967725dffeb378a0dbf1e4d", "approvers", List.of(), "changeWindows", List.of()),
                     Map.of("name", "prod", "cloud", "oci", "planned", true, "approvers", List.of("a", "b"),
                             "changeWindows", List.of("Tue 22:00-02:00 (next day) Europe/London"))));
+        } else if (path.equals("/api/banks/sample-bank-uk/clusters")) {
+            answer = Json.write(List.of(Map.of("name", "nonprod", "cloud", "oci", "environments", List.of("dev", "demo"),
+                    "infrastructure", true, "approvedPlan", Map.of("counts", Map.of("add", 3, "change", 0, "destroy", 0, "replace", 0)))));
+        } else if (path.endsWith("/infra-plans")) {
+            status = 202;
+            answer = Json.write(Map.of("id", "0b3e5c1a-6f0e-4a8c-9d2b-1f2e3d4c5b6a", "kind", "infra-plan", "cluster", "nonprod"));
         } else if (path.endsWith("/releases")) {
             status = 202;
             answer = Json.write(Map.of("id", "0b3e5c1a-6f0e-4a8c-9d2b-1f2e3d4c5b6a", "kind", "release", "environment", "dev",
@@ -160,6 +166,18 @@ class CliTest {
         Run r = run("banks", "--url", base);
         assertEquals(1, r.code());
         assertTrue(r.err().contains("sbp-ds login"), r.err());
+    }
+
+    @Test
+    void clustersAndInfraPlans() throws IOException {
+        Files.writeString(home.resolve("token"), "tok-123");
+        Run c = run("clusters", "sample-bank-uk", "--url", base);
+        assertEquals(0, c.code(), c.err());
+        assertTrue(c.out().contains("nonprod") && c.out().contains("infra/nonprod/") && c.out().contains("add=3"), c.out());
+        Run p = run("plan-infra", "sample-bank-uk", "nonprod", "--url", base);
+        assertEquals(0, p.code(), p.err());
+        assertTrue(calls.contains("POST /api/banks/sample-bank-uk/clusters/nonprod/infra-plans"), calls.toString());
+        assertTrue(p.out().contains("infrastructure plan for cluster nonprod"), p.out());
     }
 
     @Test

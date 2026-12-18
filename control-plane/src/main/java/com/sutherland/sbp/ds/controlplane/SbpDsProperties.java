@@ -28,7 +28,7 @@ public record SbpDsProperties(List<Bank> banks, GitHub github, Identity identity
     }
 
     /** One bank: its environments repository, and optionally its Argo CD for live status. */
-    public record Bank(String id, String repository, String branch, String workflow, ArgoCd argocd) {
+    public record Bank(String id, String repository, String branch, String workflow, String terraformWorkflow, ArgoCd argocd) {
         public Bank {
             if (id == null || !id.matches("[a-z0-9][a-z0-9-]{1,40}")) {
                 throw new IllegalArgumentException("sbp-ds.banks[].id must be the bank's short name (bank-profile.yaml bank)");
@@ -38,6 +38,7 @@ public record SbpDsProperties(List<Bank> banks, GitHub github, Identity identity
             }
             branch = branch == null || branch.isBlank() ? "main" : branch;
             workflow = workflow == null || workflow.isBlank() ? "release.yml" : workflow;
+            terraformWorkflow = terraformWorkflow == null || terraformWorkflow.isBlank() ? "terraform.yml" : terraformWorkflow;
         }
     }
 

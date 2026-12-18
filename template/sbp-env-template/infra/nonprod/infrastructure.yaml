@@ -1,0 +1,28 @@
+# The hub Terraform for cluster nonprod (dev and demo). The Terraform runner (.github/workflows/terraform.yml) plans it,
+# a named person approves the plan's pull request in SBP-DS, and the runner applies exactly that plan.
+# No secrets here: the runner takes them from GitHub secrets TF_NONPROD_* and OCI_NONPROD_* (docs/terraform-runner.md).
+apiVersion: sbp.sutherland/v1
+kind: Infrastructure
+cluster: nonprod
+cloud: oci
+hubCommit: 79c4b190843406c33967725dffeb378a0dbf1e4d   # the hub's infra/terraform/oci at this commit
+backend:                                              # state in OCI Object Storage (S3-compatible), as backend.hcl.example
+  bucket: pbp-terraform-state
+  key: uk/nonprod/terraform.tfstate
+  region: uk-london-1
+  endpoints: {s3: "https://NAMESPACE.compat.objectstorage.uk-london-1.oraclecloud.com"}
+  skip_region_validation: true
+  skip_credentials_validation: true
+  skip_requesting_account_id: true
+  skip_metadata_api_check: true
+  use_path_style: true
+variables:                                            # terraform.tfvars, without the secret ones
+  region: uk-london-1
+  env: nonprod
+  compartment_id: ocid1.compartment.oc1..REPLACE
+  tenancy_ocid: ocid1.tenancy.oc1..REPLACE
+  node_image_id: ocid1.image.oc1.uk-london-1.REPLACE  # Oracle Linux OKE image for kubernetes_version
+  streaming_user: REPLACE-tenancy/REPLACE-user        # the services' Streaming user (Terraform does not create users)
+  modules: [onboarding, payments, compliance, cards, creditcards, recon]
+  thredd_ehi_source_cidrs: []
+runner: {}                                            # OCI: the runner signs in with an API key (GitHub secrets OCI_NONPROD_*)

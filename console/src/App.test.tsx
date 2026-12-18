@@ -11,8 +11,8 @@ const envs: EnvironmentState[] = [
 ];
 
 const pull = (over: Partial<PullView> = {}): PullView => ({
-  number: 12, title: 'Release 2026.12.3 to demo', url: 'https://github.com/o/r/pull/12', environment: 'demo', release: '2026.12.3',
-  commit: 'abcdef123456', requester: 'asha', requestedThroughSbpDs: true, approvals: [], mergeable: false, waitingForWindow: false,
+  number: 12, kind: 'release', title: 'Release 2026.12.3 to demo', url: 'https://github.com/o/r/pull/12', environment: 'demo',
+  cluster: null, release: '2026.12.3', commit: 'abcdef123456', destroys: 0, protectedDestroys: 0, requester: 'asha', requestedThroughSbpDs: true, approvals: [], mergeable: false, waitingForWindow: false,
   windowOpens: null, reasons: ['needs an approval from someone other than the requester'], merged: false, ...over,
 });
 
@@ -27,6 +27,13 @@ function fakeApi(roles: string[], pulls: PullView[] = []): Api {
     ]),
     release: vi.fn().mockResolvedValue({ id: '0b3e5c1a-6f0e-4a8c-9d2b-1f2e3d4c5b6a', kind: 'release', environment: 'dev', release: '2026.12.3', commit: 'abcdef1', fromEnvironment: null }),
     pulls: vi.fn().mockResolvedValue(pulls),
+    clusters: vi.fn().mockResolvedValue([
+      { name: 'nonprod', cloud: 'oci', environments: ['dev', 'demo'], infrastructure: true,
+        approvedPlan: { counts: { add: 3, change: 1, destroy: 0, replace: 0 }, fingerprint: 'abc', protected: [] } },
+      { name: 'prod', cloud: 'oci', environments: ['prod'], infrastructure: false, approvedPlan: null },
+    ]),
+    planInfra: vi.fn().mockResolvedValue({ id: '0b3e5c1a-6f0e-4a8c-9d2b-1f2e3d4c5b6a', kind: 'infra-plan', environment: null,
+      release: null, commit: null, fromEnvironment: null, cluster: 'nonprod' }),
     approve: vi.fn().mockResolvedValue(pull({ approvals: [{ approver: 'ravi', comment: null, at: '2026-12-15T23:00:00Z' }], merged: true, mergeable: true, reasons: [] })),
     reject: vi.fn().mockResolvedValue(pull()),
     merge: vi.fn().mockResolvedValue(pull({ merged: true })),
@@ -82,8 +89,8 @@ describe('console', () => {
   it('an approver approves; approving merges when the gates allow', async () => {
     const api = fakeApi(['sbp-ds-approver'], [pull()]);
     render(<App api={api} />);
-    fireEvent.click(await screen.findByRole('button', { name: /Releases/ }));
-    const card = await screen.findByRole('article', { name: 'Release pull request 12' });
+    fireEvent.click(await screen.findByRole('button', { name: /Approvals/ }));
+    const card = await screen.findByRole('article', { name: 'Pull request 12' });
     expect(within(card).getByText(/needs an approval/)).toBeTruthy();
     fireEvent.click(within(card).getByRole('button', { name: 'Approve' }));
     const dialog = screen.getByRole('dialog', { name: 'Approve #12' });
@@ -96,16 +103,16 @@ describe('console', () => {
     const api = fakeApi(['sbp-ds-approver'], [pull()]);
     (api.approve as ReturnType<typeof vi.fn>).mockRejectedValue(new Refused(403, 'the requester cannot approve their own release to demo (four eyes)'));
     render(<App api={api} />);
-    fireEvent.click(await screen.findByRole('button', { name: /Releases/ }));
-    fireEvent.click(within(await screen.findByRole('article', { name: 'Release pull request 12' })).getByRole('button', { name: 'Approve' }));
+    fireEvent.click(await screen.findByRole('button', { name: /Approvals/ }));
+    fireEvent.click(within(await screen.findByRole('article', { name: 'Pull request 12' })).getByRole('button', { name: 'Approve' }));
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Approve' }));
     expect((await within(screen.getByRole('dialog')).findByRole('alert')).textContent).toContain('four eyes');
   });
 
   it('a release not requested through SBP-DS cannot be approved here', async () => {
     render(<App api={fakeApi(['sbp-ds-approver'], [pull({ requestedThroughSbpDs: false, requester: 'someone' })])} />);
-    fireEvent.click(await screen.findByRole('button', { name: /Releases/ }));
-    const card = await screen.findByRole('article', { name: 'Release pull request 12' });
+    fireEvent.click(await screen.findByRole('button', { name: /Approvals/ }));
+    const card = await screen.findByRole('article', { name: 'Pull request 12' });
     expect(within(card).getByText('not through SBP-DS')).toBeTruthy();
     expect((within(card).getByRole('button', { name: 'Approve' }) as HTMLButtonElement).disabled).toBe(true);
   });
@@ -113,12 +120,34 @@ describe('console', () => {
   it('a reject needs a reason', async () => {
     const api = fakeApi(['sbp-ds-approver'], [pull()]);
     render(<App api={api} />);
-    fireEvent.click(await screen.findByRole('button', { name: /Releases/ }));
-    fireEvent.click(within(await screen.findByRole('article', { name: 'Release pull request 12' })).getByRole('button', { name: 'Reject' }));
+    fireEvent.click(await screen.findByRole('button', { name: /Approvals/ }));
+    fireEvent.click(within(await screen.findByRole('article', { name: 'Pull request 12' })).getByRole('button', { name: 'Reject' }));
     const dialog = screen.getByRole('dialog', { name: 'Reject #12' });
     fireEvent.click(within(dialog).getByRole('button', { name: 'Reject' }));
     expect(await within(dialog).findByRole('alert')).toBeTruthy();
     expect(api.reject).not.toHaveBeenCalled();
+  });
+
+  it('a releaser plans a cluster with Terraform', async () => {
+    const api = fakeApi(['sbp-ds-releaser']);
+    render(<App api={api} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Infrastructure' }));
+    const nonprod = await screen.findByRole('article', { name: 'Cluster nonprod' });
+    expect(within(nonprod).getByText('3 add, 1 change, 0 replace, 0 destroy')).toBeTruthy();
+    expect(within(screen.getByRole('article', { name: 'Cluster prod' })).queryByRole('button', { name: 'Plan' }), 'no Terraform described').toBeNull();
+    fireEvent.click(within(nonprod).getByRole('button', { name: 'Plan' }));
+    await waitFor(() => expect(api.planInfra).toHaveBeenCalledWith('sample-bank-uk', 'nonprod'));
+    expect(await screen.findByRole('status')).toHaveProperty('textContent', expect.stringContaining('Requested a plan for nonprod'));
+  });
+
+  it('warns when an infrastructure plan deletes or replaces data or platform resources', async () => {
+    const infraPull = pull({ number: 13, kind: 'infra', title: 'Infrastructure plan for nonprod', environment: null, cluster: 'nonprod',
+      release: null, commit: null, destroys: 2, protectedDestroys: 1, reasons: ['needs 2 more approvals other than the requester'] });
+    render(<App api={fakeApi(['sbp-ds-approver'], [infraPull])} />);
+    fireEvent.click(await screen.findByRole('button', { name: /Approvals/ }));
+    const card = await screen.findByRole('article', { name: 'Pull request 13' });
+    expect(within(card).getByRole('note').textContent).toContain('two approvers');
+    expect(within(card).getByText('infrastructure')).toBeTruthy();
   });
 
   it('shows the audit trail', async () => {

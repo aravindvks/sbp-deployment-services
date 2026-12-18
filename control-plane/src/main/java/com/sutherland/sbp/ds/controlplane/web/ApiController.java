@@ -76,6 +76,20 @@ public class ApiController {
         return releases.request(bank, env, body, auth.getName());
     }
 
+    @GetMapping("/banks/{bank}/clusters")
+    public List<BankReader.ClusterState> clusters(@PathVariable String bank) {
+        return reader.clusters(properties.bank(bank));
+    }
+
+    @PostMapping("/banks/{bank}/clusters/{cluster}/infra-plans")
+    @ResponseStatus(HttpStatus.ACCEPTED)
+    public Requested infraPlan(@PathVariable String bank, @PathVariable String cluster, Authentication auth) {
+        if (!cluster.matches("[a-z0-9][a-z0-9-]{0,30}")) {
+            throw new IllegalArgumentException("cluster must be lower-case letters, digits and hyphens");
+        }
+        return releases.requestInfraPlan(bank, cluster, auth.getName());
+    }
+
     @GetMapping("/banks/{bank}/pulls")
     public List<PullView> pulls(@PathVariable String bank) {
         return releases.pending(bank);

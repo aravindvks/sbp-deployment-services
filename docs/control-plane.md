@@ -46,6 +46,8 @@ sbp-ds promote sample-bank-uk dev demo
 sbp-ds history sample-bank-uk dev
 sbp-ds rollback sample-bank-uk dev --to 2026.12.1
 sbp-ds audit sample-bank-uk
+sbp-ds clusters sample-bank-uk
+sbp-ds plan-infra sample-bank-uk nonprod      # the Terraform runner (docs/terraform-runner.md)
 ```
 
 Sign-in uses the device flow: the CLI shows a link and code, and the person signs in in a browser. The identity
@@ -74,6 +76,7 @@ Local development: `cd console && npm install && npm run dev` (port 3100, calls 
 | --- | --- |
 | `GET /api/me`, `/api/banks`, `/api/banks/{bank}/environments`, `.../environments/{env}/history`, `.../pulls`, `.../audit` | viewer |
 | `POST /api/banks/{bank}/environments/{env}/releases` with `{release, commit}`, `{fromEnvironment}` or `{rollbackTo}` | releaser |
+| `GET /api/banks/{bank}/clusters`; `POST /api/banks/{bank}/clusters/{cluster}/infra-plans` (step 6) | viewer; releaser |
 | `POST /api/banks/{bank}/pulls/{n}/approve` `{comment}`, `.../reject` `{reason}`, `.../merge` | approver |
 
 Errors are problem+json with a `detail` a person can act on.

@@ -15,6 +15,7 @@ import com.sutherland.sbp.ds.core.Versions;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -27,9 +28,10 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 /**
- * Releases through the gates. A request runs the bank's release workflow (which opens a release pull request); an
- * approval is recorded against the pull request's head commit; the pull request is merged, and so deployed by Argo
- * CD, only when {@link ReleasePolicy} allows it. Every step lands in the audit trail.
+ * Releases and infrastructure plans through the gates. A request runs one of the bank's workflows (release.yml or
+ * terraform.yml), which opens a pull request; an approval is recorded against the pull request's head commit; the
+ * pull request is merged, and so deployed by Argo CD or applied by the Terraform runner, only when {@link ReleasePolicy}
+ * allows it. Every step lands in the audit trail.
  */
 @Service
 public class ReleaseService {
@@ -40,14 +42,22 @@ public class ReleaseService {
     public record ReleaseRequest(String release, String commit, String fromEnvironment, String rollbackTo) {
     }
 
-    public record Requested(UUID id, String kind, String environment, String release, String commit, String fromEnvironment) {
+    public record Requested(UUID id, String kind, String environment, String release, String commit, String fromEnvironment,
+                            String cluster) {
     }
 
-    /** A release pull request waiting in a bank's repository, with the gates' decision now. */
-    public record PullView(int number, String title, String url, String environment, String release, String commit,
-                           String requester, boolean requestedThroughSbpDs, List<Store.Approval> approvals,
-                           boolean mergeable, boolean waitingForWindow, Instant windowOpens, List<String> reasons,
-                           boolean merged) {
+    /** A pull request waiting in a bank's repository (a release or an infrastructure plan), with the gates' decision now. */
+    public record PullView(int number, String kind, String title, String url, String environment, String cluster,
+                           String release, String commit, int destroys, int protectedDestroys, String requester,
+                           boolean requestedThroughSbpDs, List<Store.Approval> approvals, boolean mergeable,
+                           boolean waitingForWindow, Instant windowOpens, List<String> reasons, boolean merged) {
+    }
+
+    /** The gates for one pull request. */
+    private interface Gate {
+        Optional<String> refuse(String requester, String user);
+
+        ReleasePolicy.Decision decide(String requester, Collection<String> approvedBy, Instant now);
     }
 
     private final SbpDsProperties properties;
@@ -105,7 +115,7 @@ public class ReleaseService {
         }
         UUID id = UUID.randomUUID();
         Instant now = clock.instant();
-        store.save(new Store.Request(id, bank.id(), env, kind, release, commit, from, user, now));
+        store.save(new Store.Request(id, bank.id(), env, null, kind, release, commit, from, user, now));
         Map<String, String> inputs = new LinkedHashMap<>();
         inputs.put("environment", env);
         if (release != null) {
@@ -118,9 +128,29 @@ public class ReleaseService {
         inputs.put("requested_by", user);
         inputs.put("request_id", id.toString());
         github.dispatch(bank.repository(), bank.workflow(), bank.branch(), inputs);
-        store.audit(now, user, Action.REQUESTED, bank.id(), env, null, release,
+        store.audit(now, user, Action.REQUESTED, bank.id(), env, null, null, release,
                 kind + (from != null ? " from " + from : "") + (commit != null ? " hub " + commit : "") + " request " + id);
-        return new Requested(id, kind, env, release, commit, from);
+        return new Requested(id, kind, env, release, commit, from, null);
+    }
+
+    /** Runs the Terraform runner's plan for a cluster; it opens a pull request with the plan for approval. */
+    public Requested requestInfraPlan(String bankId, String cluster, String user) {
+        Bank bank = properties.bank(bankId);
+        reader.infraRules(bank, cluster);
+        if (github.file(bank.repository(), "infra/" + cluster + "/infrastructure.yaml", bank.branch()).isEmpty()) {
+            throw new ApiException(HttpStatus.CONFLICT, "cluster " + cluster + " has no infra/" + cluster
+                    + "/infrastructure.yaml: describe its Terraform there first (docs/terraform-runner.md)");
+        }
+        UUID id = UUID.randomUUID();
+        Instant now = clock.instant();
+        store.save(new Store.Request(id, bank.id(), null, cluster, "infra-plan", null, null, null, user, now));
+        Map<String, String> inputs = new LinkedHashMap<>();
+        inputs.put("cluster", cluster);
+        inputs.put("requested_by", user);
+        inputs.put("request_id", id.toString());
+        github.dispatch(bank.repository(), bank.terraformWorkflow(), bank.branch(), inputs);
+        store.audit(now, user, Action.REQUESTED, bank.id(), null, cluster, null, null, "infrastructure plan request " + id);
+        return new Requested(id, "infra-plan", null, null, null, null, cluster);
     }
 
     public List<PullView> pending(String bankId) {
@@ -129,7 +159,7 @@ public class ReleaseService {
         for (PullRequest pr : github.openPulls(bank.repository())) {
             Optional<ReleasePull> rp = ReleasePull.of(pr.number(), pr.headRef(), pr.body(), pr.labels());
             if (rp.isPresent()) {
-                out.add(view(bank, pr, rp.get(), reader.rules(bank, rp.get().environment())));
+                out.add(view(bank, pr, rp.get()));
             }
         }
         return out;
@@ -137,58 +167,53 @@ public class ReleaseService {
 
     public PullView approve(String bankId, int number, String user, String comment) {
         Bank bank = properties.bank(bankId);
-        PullRequest pr = openReleasePull(bank, number);
+        PullRequest pr = openSbpDsPull(bank, number);
         ReleasePull rp = ReleasePull.of(pr.number(), pr.headRef(), pr.body(), pr.labels()).orElseThrow();
-        EnvironmentRules rules = reader.rules(bank, rp.environment());
         String requester = requester(bank, rp).orElseThrow(() -> new ApiException(HttpStatus.CONFLICT,
                 "#" + number + " was not requested through SBP-DS, so nobody can vouch for who asked: request it again here"));
-        Optional<String> refused = ReleasePolicy.refuseApproval(rules, requester, user);
+        Optional<String> refused = gate(bank, rp).refuse(requester, user);
         Instant now = clock.instant();
         if (refused.isPresent()) {
-            store.audit(now, user, Action.APPROVAL_REFUSED, bank.id(), rp.environment(), number, rp.release(), refused.get());
+            audit(now, user, Action.APPROVAL_REFUSED, bank, rp, refused.get());
             throw new ApiException(HttpStatus.FORBIDDEN, refused.get());
         }
         store.approve(bank.id(), number, pr.headSha(), user, comment, now);
-        store.audit(now, user, Action.APPROVED, bank.id(), rp.environment(), number, rp.release(),
-                "head " + pr.headSha() + (comment == null || comment.isBlank() ? "" : ": " + comment));
+        audit(now, user, Action.APPROVED, bank, rp, "head " + pr.headSha() + (comment == null || comment.isBlank() ? "" : ": " + comment));
         github.comment(bank.repository(), number, "Approved in SBP-DS by " + user + " for commit " + pr.headSha()
                 + (comment == null || comment.isBlank() ? "." : ": " + comment));
-        return mergeIfAllowed(bank, pr, rp, rules, "approval by " + user);
+        return mergeIfAllowed(bank, pr, rp, "approval by " + user);
     }
 
     public PullView reject(String bankId, int number, String user, String reason) {
         Bank bank = properties.bank(bankId);
-        PullRequest pr = openReleasePull(bank, number);
+        PullRequest pr = openSbpDsPull(bank, number);
         ReleasePull rp = ReleasePull.of(pr.number(), pr.headRef(), pr.body(), pr.labels()).orElseThrow();
         if (reason == null || reason.isBlank()) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, "say why the release is rejected");
+            throw new ApiException(HttpStatus.BAD_REQUEST, "say why it is rejected");
         }
         github.comment(bank.repository(), number, "Rejected in SBP-DS by " + user + ": " + reason);
         github.close(bank.repository(), number);
-        store.audit(clock.instant(), user, Action.REJECTED, bank.id(), rp.environment(), number, rp.release(), reason);
-        return view(bank, pr, rp, reader.rules(bank, rp.environment()));
+        audit(clock.instant(), user, Action.REJECTED, bank, rp, reason);
+        return view(bank, pr, rp);
     }
 
     /** Merges now if the gates allow (for a window that has opened since the approval). */
     public PullView merge(String bankId, int number, String user) {
         Bank bank = properties.bank(bankId);
-        PullRequest pr = openReleasePull(bank, number);
+        PullRequest pr = openSbpDsPull(bank, number);
         ReleasePull rp = ReleasePull.of(pr.number(), pr.headRef(), pr.body(), pr.labels()).orElseThrow();
-        return mergeIfAllowed(bank, pr, rp, reader.rules(bank, rp.environment()), "merge asked by " + user);
+        return mergeIfAllowed(bank, pr, rp, "merge asked by " + user);
     }
 
-    /** Merges approved release pull requests whose change window has opened. */
+    /** Merges approved pull requests whose change window has opened. */
     @Scheduled(fixedDelayString = "${sbp-ds.merge-check-interval:PT5M}", initialDelayString = "${sbp-ds.merge-check-interval:PT5M}")
     public void mergeWaiting() {
         for (Bank bank : properties.banks()) {
             try {
                 for (PullRequest pr : github.openPulls(bank.repository())) {
                     Optional<ReleasePull> rp = ReleasePull.of(pr.number(), pr.headRef(), pr.body(), pr.labels());
-                    if (rp.isPresent()) {
-                        EnvironmentRules rules = reader.rules(bank, rp.get().environment());
-                        if (view(bank, pr, rp.get(), rules).mergeable()) {
-                            mergeIfAllowed(bank, pr, rp.get(), rules, "change window open");
-                        }
+                    if (rp.isPresent() && view(bank, pr, rp.get()).mergeable()) {
+                        mergeIfAllowed(bank, pr, rp.get(), "change window open");
                     }
                 }
             } catch (RuntimeException e) {
@@ -197,8 +222,8 @@ public class ReleaseService {
         }
     }
 
-    private PullView mergeIfAllowed(Bank bank, PullRequest pr, ReleasePull rp, EnvironmentRules rules, String why) {
-        PullView v = view(bank, pr, rp, rules);
+    private PullView mergeIfAllowed(Bank bank, PullRequest pr, ReleasePull rp, String why) {
+        PullView v = view(bank, pr, rp);
         if (!v.mergeable()) {
             return v;
         }
@@ -206,23 +231,58 @@ public class ReleaseService {
         try {
             github.merge(bank.repository(), pr.number(), pr.headSha(), pr.title());
         } catch (GitHubException e) {
-            store.audit(now, "sbp-ds", Action.MERGE_FAILED, bank.id(), rp.environment(), pr.number(), rp.release(), e.getMessage());
+            audit(now, "sbp-ds", Action.MERGE_FAILED, bank, rp, e.getMessage());
             throw new ApiException(HttpStatus.BAD_GATEWAY, "approved, but GitHub refused the merge: " + e.getMessage());
         }
-        store.audit(now, "sbp-ds", Action.MERGED, bank.id(), rp.environment(), pr.number(), rp.release(),
+        audit(now, "sbp-ds", Action.MERGED, bank, rp,
                 why + "; approvals " + v.approvals().stream().map(Store.Approval::approver).toList() + "; head " + pr.headSha());
-        return new PullView(v.number(), v.title(), v.url(), v.environment(), v.release(), v.commit(), v.requester(),
-                v.requestedThroughSbpDs(), v.approvals(), true, false, null, List.of(), true);
+        return new PullView(v.number(), v.kind(), v.title(), v.url(), v.environment(), v.cluster(), v.release(), v.commit(),
+                v.destroys(), v.protectedDestroys(), v.requester(), v.requestedThroughSbpDs(), v.approvals(), true, false, null,
+                List.of(), true);
     }
 
-    private PullView view(Bank bank, PullRequest pr, ReleasePull rp, EnvironmentRules rules) {
+    private PullView view(Bank bank, PullRequest pr, ReleasePull rp) {
         Optional<String> requester = requester(bank, rp);
         List<Store.Approval> approvals = store.approvals(bank.id(), pr.number(), pr.headSha());
-        ReleasePolicy.Decision d = ReleasePolicy.decide(rules, requester.orElse(null),
+        ReleasePolicy.Decision d = gate(bank, rp).decide(requester.orElse(null),
                 approvals.stream().map(Store.Approval::approver).toList(), clock.instant());
-        return new PullView(pr.number(), pr.title(), pr.url(), rp.environment(), rp.release(), rp.commit(),
+        return new PullView(pr.number(), rp.kind().name().toLowerCase(java.util.Locale.ROOT), pr.title(), pr.url(),
+                rp.environment(), rp.cluster(), rp.release(), rp.commit(), rp.destroys(), rp.protectedDestroys(),
                 requester.orElse(rp.requester()), requester.isPresent(), approvals, d.mergeable(), d.waitingForWindow(),
                 d.windowOpens().orElse(null), d.reasons(), pr.merged());
+    }
+
+    private Gate gate(Bank bank, ReleasePull rp) {
+        if (rp.kind() == ReleasePull.Kind.INFRA) {
+            List<EnvironmentRules> members = reader.infraRules(bank, rp.cluster());
+            return new Gate() {
+                @Override
+                public Optional<String> refuse(String requester, String user) {
+                    return ReleasePolicy.refuseInfraApproval(members, requester, user);
+                }
+
+                @Override
+                public ReleasePolicy.Decision decide(String requester, Collection<String> approvedBy, Instant now) {
+                    return ReleasePolicy.decideInfra(members, requester, approvedBy, rp.protectedDestroys(), now);
+                }
+            };
+        }
+        EnvironmentRules rules = reader.rules(bank, rp.environment());
+        return new Gate() {
+            @Override
+            public Optional<String> refuse(String requester, String user) {
+                return ReleasePolicy.refuseApproval(rules, requester, user);
+            }
+
+            @Override
+            public ReleasePolicy.Decision decide(String requester, Collection<String> approvedBy, Instant now) {
+                return ReleasePolicy.decide(rules, requester, approvedBy, now);
+            }
+        };
+    }
+
+    private void audit(Instant at, String actor, Action action, Bank bank, ReleasePull rp, String detail) {
+        store.audit(at, actor, action, bank.id(), rp.environment(), rp.cluster(), rp.number(), rp.release(), detail);
     }
 
     /** The requester from the control plane's own record; the name written in the pull request is not trusted. */
@@ -237,11 +297,14 @@ public class ReleaseService {
             return Optional.empty();
         }
         return store.request(id)
-                .filter(r -> r.bank().equals(bank.id()) && r.environment().equals(rp.environment()))
+                .filter(r -> r.bank().equals(bank.id()))
+                .filter(r -> rp.kind() == ReleasePull.Kind.INFRA
+                        ? rp.cluster().equals(r.cluster()) && "infra-plan".equals(r.kind())
+                        : rp.environment().equals(r.environment()) && !"infra-plan".equals(r.kind()))
                 .map(Store.Request::requestedBy);
     }
 
-    private PullRequest openReleasePull(Bank bank, int number) {
+    private PullRequest openSbpDsPull(Bank bank, int number) {
         PullRequest pr;
         try {
             pr = github.pull(bank.repository(), number);
@@ -252,7 +315,7 @@ public class ReleaseService {
             throw new ApiException(HttpStatus.CONFLICT, "#" + number + " is " + (pr.merged() ? "merged" : pr.state()));
         }
         if (ReleasePull.of(pr.number(), pr.headRef(), pr.body(), pr.labels()).isEmpty()) {
-            throw new ApiException(HttpStatus.CONFLICT, "#" + number + " is not a release pull request from SBP-DS's release workflow");
+            throw new ApiException(HttpStatus.CONFLICT, "#" + number + " was not opened by SBP-DS's release or Terraform workflow");
         }
         return pr;
     }

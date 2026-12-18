@@ -12,14 +12,22 @@ export interface EnvironmentState {
 }
 export interface HistoryEntry { release: string; commit: string | null; gitCommit: string; message: string; author: string; at: string }
 export interface Approval { approver: string; comment: string | null; at: string }
+export interface ClusterState {
+  name: string; cloud: string; environments: string[]; infrastructure: boolean;
+  approvedPlan: { counts: Record<'add' | 'change' | 'destroy' | 'replace', number>; fingerprint: string; protected: string[] } | null;
+}
 export interface PullView {
-  number: number; title: string; url: string; environment: string; release: string; commit: string | null;
+  number: number; kind: 'release' | 'infra'; title: string; url: string; environment: string | null; cluster: string | null;
+  release: string | null; commit: string | null; destroys: number; protectedDestroys: number;
   requester: string | null; requestedThroughSbpDs: boolean; approvals: Approval[]; mergeable: boolean;
   waitingForWindow: boolean; windowOpens: string | null; reasons: string[]; merged: boolean;
 }
-export interface Requested { id: string; kind: string; environment: string; release: string | null; commit: string | null; fromEnvironment: string | null }
+export interface Requested {
+  id: string; kind: string; environment: string | null; release: string | null; commit: string | null;
+  fromEnvironment: string | null; cluster: string | null;
+}
 export interface AuditEvent {
-  id: number; at: string; actor: string; action: string; bank: string; environment: string | null;
+  id: number; at: string; actor: string; action: string; bank: string; environment: string | null; cluster: string | null;
   pull: number | null; release: string | null; detail: string | null;
 }
 export type ReleaseBody = { release: string; commit: string } | { fromEnvironment: string } | { rollbackTo: string };
@@ -36,6 +44,8 @@ export interface Api {
   history(bank: string, env: string): Promise<HistoryEntry[]>;
   release(bank: string, env: string, body: ReleaseBody): Promise<Requested>;
   pulls(bank: string): Promise<PullView[]>;
+  clusters(bank: string): Promise<ClusterState[]>;
+  planInfra(bank: string, cluster: string): Promise<Requested>;
   approve(bank: string, pr: number, comment: string): Promise<PullView>;
   reject(bank: string, pr: number, reason: string): Promise<PullView>;
   merge(bank: string, pr: number): Promise<PullView>;
@@ -71,6 +81,8 @@ export function httpApi(token: () => Promise<string>, base = ''): Api {
     history: (bank, env) => call('GET', `${b(bank)}/environments/${encodeURIComponent(env)}/history`),
     release: (bank, env, body) => call('POST', `${b(bank)}/environments/${encodeURIComponent(env)}/releases`, body),
     pulls: (bank) => call('GET', `${b(bank)}/pulls`),
+    clusters: (bank) => call('GET', `${b(bank)}/clusters`),
+    planInfra: (bank, cluster) => call('POST', `${b(bank)}/clusters/${encodeURIComponent(cluster)}/infra-plans`, {}),
     approve: (bank, pr, comment) => call('POST', `${b(bank)}/pulls/${pr}/approve`, { comment }),
     reject: (bank, pr, reason) => call('POST', `${b(bank)}/pulls/${pr}/reject`, { reason }),
     merge: (bank, pr) => call('POST', `${b(bank)}/pulls/${pr}/merge`, {}),
