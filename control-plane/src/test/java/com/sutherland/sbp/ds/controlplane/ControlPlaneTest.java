@@ -306,6 +306,79 @@ class ControlPlaneTest {
                 .andExpect(jsonPath("$.commit").value("1111111aaaaa"));
     }
 
+    /** The infrastructure plan's pull request the Terraform workflow would open. */
+    void openInfraPull(int number, String cluster, String requestId, int protectedDestroys) {
+        String body = "Terraform plan for cluster **" + cluster + "**: 1 to add.\n\n- Requested by: someone\n- Deletes or replaces: "
+                + protectedDestroys + "\n- Protected deletes or replaces: " + protectedDestroys + "\n"
+                + (requestId == null ? "" : "- SBP-DS request: " + requestId + "\n");
+        PullRequest pr = new PullRequest(number, "Infrastructure plan for " + cluster, body, "sbp-infra/" + cluster + "/77",
+                "infrasha" + number, "https://github.com/" + REPO + "/pull/" + number, "open", false, List.of(),
+                Instant.parse("2026-12-15T22:00:00Z"));
+        when(github.pull(REPO, number)).thenReturn(pr);
+        when(github.openPulls(REPO)).thenReturn(List.of(pr));
+    }
+
+    String requestInfraPlan(String cluster, String user) throws Exception {
+        file("infra/" + cluster + "/infrastructure.yaml", "kind: Infrastructure\ncluster: " + cluster + "\n");
+        mvc.perform(post("/api/banks/sample-bank-uk/clusters/" + cluster + "/infra-plans").with(user(user, "sbp-ds-releaser")))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.kind").value("infra-plan"))
+                .andExpect(jsonPath("$.cluster").value(cluster));
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<Map<String, String>> inputs = ArgumentCaptor.forClass(Map.class);
+        verify(github, org.mockito.Mockito.atLeastOnce()).dispatch(eq(REPO), eq("terraform.yml"), eq("main"), inputs.capture());
+        org.junit.jupiter.api.Assertions.assertEquals(cluster, inputs.getValue().get("cluster"));
+        return inputs.getValue().get("request_id");
+    }
+
+    @Test
+    void infrastructureIsNeverSelfApprovedAndDestroysNeedTwoApprovers() throws Exception {
+        String id = requestInfraPlan("dev", "asha");
+        openInfraPull(60, "dev", id, 1);
+        mvc.perform(post("/api/banks/sample-bank-uk/pulls/60/approve").with(user("asha", "sbp-ds-approver"))
+                        .contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.detail", containsString("own infrastructure plan")));
+        mvc.perform(post("/api/banks/sample-bank-uk/pulls/60/approve").with(user("ravi", "sbp-ds-approver"))
+                        .contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.kind").value("infra"))
+                .andExpect(jsonPath("$.merged").value(false))
+                .andExpect(jsonPath("$.reasons[0]", containsString("needs 1 more approval")));
+        verify(github, never()).merge(anyString(), anyInt(), anyString(), anyString());
+        mvc.perform(post("/api/banks/sample-bank-uk/pulls/60/approve").with(user("meera", "sbp-ds-approver"))
+                        .contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.merged").value(true));
+        verify(github).merge(REPO, 60, "infrasha60", "Infrastructure plan for dev");
+        mvc.perform(get("/api/banks/sample-bank-uk/audit").with(user("vera", "sbp-ds-viewer")))
+                .andExpect(jsonPath("$[0].action").value("MERGED"))
+                .andExpect(jsonPath("$[0].cluster").value("dev"));
+    }
+
+    @Test
+    void infraPlanNeedsAnInfrastructureFileAndAKnownCluster() throws Exception {
+        mvc.perform(post("/api/banks/sample-bank-uk/clusters/dev/infra-plans").with(user("asha", "sbp-ds-releaser")))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.detail", containsString("infrastructure.yaml")));
+        mvc.perform(post("/api/banks/sample-bank-uk/clusters/nowhere/infra-plans").with(user("asha", "sbp-ds-releaser")))
+                .andExpect(status().isNotFound());
+        mvc.perform(post("/api/banks/sample-bank-uk/clusters/dev/infra-plans").with(user("vera", "sbp-ds-viewer")))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void clustersListTheirEnvironmentsAndLastApprovedPlan() throws Exception {
+        file("infra/prod/infrastructure.yaml", "kind: Infrastructure\n");
+        file("infra/prod/plan.json", "{\"format\":1,\"fingerprint\":\"abc\",\"counts\":{\"add\":3,\"change\":0,\"destroy\":0,\"replace\":0},\"protected\":[]}");
+        mvc.perform(get("/api/banks/sample-bank-uk/clusters").with(user("vera", "sbp-ds-viewer")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(3)))
+                .andExpect(jsonPath("$[2].name").value("prod"))
+                .andExpect(jsonPath("$[2].infrastructure").value(true))
+                .andExpect(jsonPath("$[2].approvedPlan.counts.add").value(3));
+    }
+
     @Test
     void consoleSettingsArePublicAndThePageIsLockedDown() throws Exception {
         mvc.perform(get("/console/config"))

@@ -43,6 +43,7 @@ public class SecurityConfig {
                         // The web console's files and its sign-in settings (step 5); its data needs sign-in like the CLI's.
                         .requestMatchers(HttpMethod.GET, "/", "/index.html", "/favicon.svg", "/assets/**", "/console/config").permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/banks/*/environments/*/releases").hasAuthority(RELEASER)
+                        .requestMatchers(HttpMethod.POST, "/api/banks/*/clusters/*/infra-plans").hasAuthority(RELEASER)
                         .requestMatchers(HttpMethod.POST, "/api/banks/*/pulls/**").hasAuthority(APPROVER)
                         .requestMatchers(HttpMethod.GET, "/api/**").hasAnyAuthority(VIEWER, RELEASER, APPROVER)
                         .anyRequest().denyAll())

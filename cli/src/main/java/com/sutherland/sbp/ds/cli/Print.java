@@ -34,6 +34,25 @@ final class Print {
                 table(out, rows, "environment", "cloud", "release", "hub commit", "argo cd", "gates");
             }
             case "history" -> table(out, rows(r), "release", "commit", "at", "author", "message");
+            case "clusters" -> {
+                List<Map<String, Object>> rows = new ArrayList<>();
+                for (Map<?, ?> c : rows(r)) {
+                    Map<String, Object> row = new java.util.LinkedHashMap<>();
+                    row.put("cluster", c.get("name"));
+                    row.put("cloud", c.get("cloud"));
+                    row.put("environments", c.get("environments"));
+                    row.put("terraform", Boolean.TRUE.equals(c.get("infrastructure")) ? "infra/" + c.get("name") + "/" : "-");
+                    Object plan = c.get("approvedPlan");
+                    row.put("last approved plan", plan instanceof Map<?, ?> p ? String.valueOf(p.get("counts")) : "-");
+                    rows.add(row);
+                }
+                table(out, rows, "cluster", "cloud", "environments", "terraform", "last approved plan");
+            }
+            case "plan-infra" -> {
+                Map<?, ?> m = (Map<?, ?>) r;
+                out.println("Requested an infrastructure plan for cluster " + m.get("cluster") + " (request " + m.get("id") + ").");
+                out.println("The Terraform runner plans and opens a pull request; see 'sbp-ds pending'. Merging it applies exactly that plan.");
+            }
             case "release", "promote", "rollback" -> {
                 Map<?, ?> m = (Map<?, ?>) r;
                 out.println("Requested " + m.get("kind") + " to " + m.get("environment")
@@ -63,6 +82,9 @@ final class Print {
                 : Boolean.TRUE.equals(p.get("waitingForWindow")) ? "approved, waiting for the change window (" + p.get("windowOpens") + ")"
                 : "waiting";
         out.println("#" + p.get("number") + " " + p.get("title") + "  [" + state + "]");
+        if ("infra".equals(p.get("kind")) && p.get("protectedDestroys") instanceof Number n && n.intValue() > 0) {
+            out.println("    DELETES OR REPLACES data or platform resources: two approvers needed");
+        }
         out.println("    requested by " + p.get("requester")
                 + (Boolean.TRUE.equals(p.get("requestedThroughSbpDs")) ? "" : " (not through SBP-DS)") + "; " + p.get("url"));
         List<Map<?, ?>> approvals = rows(p.get("approvals"));

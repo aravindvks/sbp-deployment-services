@@ -130,6 +130,44 @@ class ReleasePolicyTest {
     }
 
     @Test
+    void readsTheTerraformWorkflowsPullRequest() {
+        String body = "Terraform plan for cluster **nonprod**: ...\n\n- Requested by: asha\n- Deletes or replaces: 2\n"
+                + "- Protected deletes or replaces: 1\n- SBP-DS request: 0b3e5c1a-6f0e-4a8c-9d2b-1f2e3d4c5b6a\n";
+        ReleasePull p = ReleasePull.of(9, "sbp-infra/nonprod/123", body, List.of()).orElseThrow();
+        assertEquals(ReleasePull.Kind.INFRA, p.kind());
+        assertEquals("nonprod", p.cluster());
+        assertEquals(null, p.environment());
+        assertEquals(2, p.destroys());
+        assertEquals(1, p.protectedDestroys());
+        ReleasePull unreadable = ReleasePull.of(10, "sbp-infra/nonprod/124", "no counts", List.of()).orElseThrow();
+        assertEquals(1, unreadable.protectedDestroys(), "unreadable counts mean two approvers");
+    }
+
+    @Test
+    void infrastructureIsNeverSelfApprovedAndDestroysNeedTwo() {
+        List<EnvironmentRules> nonprod = List.of(env("dev", Map.of()), env("demo", Map.of()));
+        assertTrue(ReleasePolicy.refuseInfraApproval(nonprod, "asha", "asha").isPresent(), "not even in dev");
+        assertTrue(ReleasePolicy.decideInfra(nonprod, "asha", List.of("ravi"), 0, TUE_23).mergeable());
+        ReleasePolicy.Decision one = ReleasePolicy.decideInfra(nonprod, "asha", List.of("ravi"), 1, TUE_23);
+        assertFalse(one.mergeable());
+        assertTrue(one.reasons().get(0).contains("needs 1 more approval"), one.reasons().toString());
+        assertTrue(ReleasePolicy.decideInfra(nonprod, "asha", List.of("ravi", "RAVI", "meera"), 1, TUE_23).mergeable());
+        assertFalse(ReleasePolicy.decideInfra(nonprod, "asha", List.of("ravi", "RAVI"), 1, TUE_23).mergeable(), "one person twice is one");
+    }
+
+    @Test
+    void productionInfrastructureNeedsNamedApproversInsideAWindowEvenWhilePlanned() {
+        EnvironmentRules plannedProd = env("prod", Map.of("planned", true, "approvers", List.of("bank-change-manager", "sutherland-delivery-lead"),
+                "changeWindows", List.of(WINDOW)));
+        List<EnvironmentRules> prod = List.of(plannedProd);
+        assertTrue(ReleasePolicy.refuseInfraApproval(prod, "asha", "ravi").isPresent(), "not named");
+        assertTrue(ReleasePolicy.decideInfra(prod, "asha", List.of("sutherland-delivery-lead"), 0, TUE_23).mergeable());
+        ReleasePolicy.Decision outside = ReleasePolicy.decideInfra(prod, "asha", List.of("sutherland-delivery-lead"), 0, WED_03);
+        assertFalse(outside.mergeable());
+        assertTrue(outside.waitingForWindow());
+    }
+
+    @Test
     void versionsOrderNumerically() {
         assertTrue(Versions.ORDER.compare("2026.12.10", "2026.12.9") > 0);
         assertThrows(IllegalArgumentException.class, () -> Versions.requireRelease("2026.12.02"));

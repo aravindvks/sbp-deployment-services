@@ -3,8 +3,9 @@ import type { Api, Bank, Me, PullView } from './api';
 import { Environments } from './Environments';
 import { Releases } from './Releases';
 import { Audit } from './Audit';
+import { Infrastructure } from './Infrastructure';
 
-type Tab = 'environments' | 'releases' | 'audit';
+type Tab = 'environments' | 'releases' | 'infrastructure' | 'audit';
 
 export interface Notice { kind: 'ok' | 'bad'; text: string }
 
@@ -83,8 +84,9 @@ export function App({ api, onSignOut }: { api: Api; onSignOut?: () => void }) {
           <nav className="tabs" aria-label="Sections">
             <button className={tab === 'environments' ? 'tab on' : 'tab'} onClick={() => setTab('environments')}>Environments</button>
             <button className={tab === 'releases' ? 'tab on' : 'tab'} onClick={() => setTab('releases')}>
-              Releases{waiting > 0 && <span className="count" aria-label={`${waiting} waiting`}>{waiting}</span>}
+              Approvals{waiting > 0 && <span className="count" aria-label={`${waiting} waiting`}>{waiting}</span>}
             </button>
+            <button className={tab === 'infrastructure' ? 'tab on' : 'tab'} onClick={() => setTab('infrastructure')}>Infrastructure</button>
             <button className={tab === 'audit' ? 'tab on' : 'tab'} onClick={() => setTab('audit')}>Audit trail</button>
           </nav>
         </div>
@@ -102,6 +104,8 @@ export function App({ api, onSignOut }: { api: Api; onSignOut?: () => void }) {
           <Environments api={api} bank={bank} tick={tick} canRelease={can('sbp-ds-releaser')} say={say} />
         ) : tab === 'releases' ? (
           <Releases api={api} bank={bank} pulls={pulls} canApprove={can('sbp-ds-approver')} me={me.name} say={say} refresh={refresh} />
+        ) : tab === 'infrastructure' ? (
+          <Infrastructure api={api} bank={bank} tick={tick} canPlan={can('sbp-ds-releaser')} say={say} />
         ) : (
           <Audit api={api} bank={bank} tick={tick} />
         )}

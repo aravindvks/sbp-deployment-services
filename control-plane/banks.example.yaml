@@ -6,6 +6,7 @@ sbp-ds:
       repository: aravindvks/sbp-env-sample-bank-uk    # its environments repository
       branch: main
       workflow: release.yml
+      terraformWorkflow: terraform.yml                  # step 6: the Terraform runner
       argocd:                                          # optional: live sync and health in status
         url: https://argocd.sbp-dev.internal
         token: ${SBP_DS_ARGOCD_TOKEN_SAMPLE_BANK_UK:}  # read-only account token (applications, get)

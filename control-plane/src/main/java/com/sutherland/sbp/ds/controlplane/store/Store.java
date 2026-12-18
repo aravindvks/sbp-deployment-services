@@ -18,15 +18,16 @@ public class Store {
 
     public enum Action { REQUESTED, APPROVED, APPROVAL_REFUSED, REJECTED, MERGED, MERGE_FAILED }
 
-    public record Request(UUID id, String bank, String environment, String kind, String release, String commit,
+    /** A request for a release (environment set) or an infrastructure plan (cluster set). */
+    public record Request(UUID id, String bank, String environment, String cluster, String kind, String release, String commit,
                           String fromEnvironment, String requestedBy, Instant requestedAt) {
     }
 
     public record Approval(String approver, String comment, Instant at) {
     }
 
-    public record Event(long id, Instant at, String actor, Action action, String bank, String environment, Integer pull,
-                        String release, String detail) {
+    public record Event(long id, Instant at, String actor, Action action, String bank, String environment, String cluster,
+                        Integer pull, String release, String detail) {
     }
 
     private final JdbcClient jdbc;
@@ -37,10 +38,11 @@ public class Store {
 
     public void save(Request r) {
         jdbc.sql("""
-                insert into release_request (id, bank, environment, kind, release_version, hub_commit, from_environment,
+                insert into release_request (id, bank, environment, cluster, kind, release_version, hub_commit, from_environment,
                                              requested_by, requested_at)
-                values (:id, :bank, :environment, :kind, :release, :commit, :from, :by, :at)""")
-                .param("id", r.id()).param("bank", r.bank()).param("environment", r.environment()).param("kind", r.kind())
+                values (:id, :bank, :environment, :cluster, :kind, :release, :commit, :from, :by, :at)""")
+                .param("id", r.id()).param("bank", r.bank()).param("environment", r.environment()).param("cluster", r.cluster())
+                .param("kind", r.kind())
                 .param("release", r.release()).param("commit", r.commit()).param("from", r.fromEnvironment())
                 .param("by", r.requestedBy()).param("at", ts(r.requestedAt()))
                 .update();
@@ -49,7 +51,7 @@ public class Store {
     public Optional<Request> request(UUID id) {
         return jdbc.sql("select * from release_request where id = :id").param("id", id)
                 .query((rs, n) -> new Request(rs.getObject("id", UUID.class), rs.getString("bank"), rs.getString("environment"),
-                        rs.getString("kind"), rs.getString("release_version"), rs.getString("hub_commit"),
+                        rs.getString("cluster"), rs.getString("kind"), rs.getString("release_version"), rs.getString("hub_commit"),
                         rs.getString("from_environment"), rs.getString("requested_by"),
                         rs.getObject("requested_at", OffsetDateTime.class).toInstant()))
                 .optional();
@@ -84,13 +86,13 @@ public class Store {
                 .list();
     }
 
-    public void audit(Instant at, String actor, Action action, String bank, String environment, Integer pull, String release,
-                      String detail) {
+    public void audit(Instant at, String actor, Action action, String bank, String environment, String cluster, Integer pull,
+                      String release, String detail) {
         jdbc.sql("""
-                insert into audit_event (at, actor, action, bank, environment, pull_number, release_version, detail)
-                values (:at, :actor, :action, :bank, :environment, :pull, :release, :detail)""")
+                insert into audit_event (at, actor, action, bank, environment, cluster, pull_number, release_version, detail)
+                values (:at, :actor, :action, :bank, :environment, :cluster, :pull, :release, :detail)""")
                 .param("at", ts(at)).param("actor", actor).param("action", action.name()).param("bank", bank)
-                .param("environment", environment).param("pull", pull).param("release", release)
+                .param("environment", environment).param("cluster", cluster).param("pull", pull).param("release", release)
                 .param("detail", detail == null ? null : detail.length() > 4000 ? detail.substring(0, 4000) : detail)
                 .update();
     }
@@ -101,7 +103,7 @@ public class Store {
                 .param("bank", bank).param("limit", limit)
                 .query((rs, n) -> new Event(rs.getLong("id"), rs.getObject("at", OffsetDateTime.class).toInstant(),
                         rs.getString("actor"), Action.valueOf(rs.getString("action")), rs.getString("bank"),
-                        rs.getString("environment"), rs.getObject("pull_number", Integer.class), rs.getString("release_version"),
+                        rs.getString("environment"), rs.getString("cluster"), rs.getObject("pull_number", Integer.class), rs.getString("release_version"),
                         rs.getString("detail")))
                 .list();
     }

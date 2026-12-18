@@ -1,0 +1,189 @@
+# SBP Deployment Services: the Terraform runner for one cluster of a bank (step 6).
+#
+# Runs in the bank's environments repository (.github/workflows/terraform.yml), with SBP-DS checked out beside it.
+#   plan:  check infra/<cluster>/infrastructure.yaml, check out the hub's Terraform at hubCommit, sign in as the
+#          runner identity, plan, and write infra/<cluster>/plan.json: the summary a person approves (counts, each
+#          resource's actions, a fingerprint; no values). The calling workflow opens the pull request.
+#   apply: plan again and apply only if the new plan has the approved fingerprint; otherwise stop.
+# The binary plan and `terraform show` output hold secrets: they stay on the runner and are deleted at the end.
+name: SBP-DS Terraform runner
+description: Plan, or apply exactly the approved plan, for one cluster's hub Terraform
+inputs:
+  mode:
+    description: plan or apply
+    required: true
+  cluster:
+    description: The cluster (infra/<cluster>/)
+    required: true
+  sbp-ds:
+    default: .sbp-ds
+  env-repo:
+    default: .
+  hub-repository:
+    default: aravindvks/sutherland-banking-platform
+  hub-token:
+    description: Read access to the hub repository
+    required: true
+  secrets:
+    description: toJSON(secrets) of the calling workflow; only the names this cluster needs are used
+    required: true
+  terraform-version:
+    default: 1.9.8
+outputs:
+  counts:
+    value: ${{ steps.plan.outputs.counts }}
+  destroys:
+    description: Resources the plan deletes or replaces
+    value: ${{ steps.plan.outputs.destroys }}
+  protected:
+    description: Deletes or replaces of data or platform resources (two approvers)
+    value: ${{ steps.plan.outputs.protected }}
+  markdown:
+    description: The plan summary as Markdown (a file path)
+    value: ${{ steps.plan.outputs.markdown }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - shell: bash
+      run: pip install --quiet pyyaml==6.0.2
+
+    - id: check
+      shell: bash
+      env:
+        SBP_DS: ${{ inputs.sbp-ds }}
+        ENV_REPO: ${{ inputs.env-repo }}
+        CLUSTER: ${{ inputs.cluster }}
+        MODE: ${{ inputs.mode }}
+      run: |
+        set -euo pipefail
+        [[ "$MODE" == plan || "$MODE" == apply ]] || { echo "::error::mode must be plan or apply"; exit 1; }
+        python3 "$SBP_DS/generator/infra.py" check "$ENV_REPO" "$CLUSTER" --github-output
+        if [[ "$MODE" == apply ]]; then
+          [[ -f "$ENV_REPO/infra/$CLUSTER/plan.json" ]] || { echo "::error::no approved plan (infra/$CLUSTER/plan.json)"; exit 1; }
+        fi
+
+    - name: Secrets for this cluster, from the repository's GitHub secrets
+      shell: bash
+      env:
+        ALL: ${{ inputs.secrets }}
+        NEEDED: ${{ steps.check.outputs.secrets }}
+        PREFIX: ${{ steps.check.outputs.secretPrefix }}
+        VARS: ${{ steps.check.outputs.secretVariables }}
+        CLOUD: ${{ steps.check.outputs.cloud }}
+        REGION: ${{ steps.check.outputs.region }}
+      run: |
+        set -euo pipefail
+        python3 - <<'PY'
+        import json, os, pathlib
+        secrets = json.loads(os.environ["ALL"])
+        missing = [n for n in os.environ["NEEDED"].split() if not secrets.get(n)]
+        if missing:
+            raise SystemExit(f"::error::missing GitHub secrets {missing} (docs/terraform-runner.md)")
+        prefix, env = os.environ["PREFIX"], open(os.environ["GITHUB_ENV"], "a")
+        def put(name, value):
+            for line in value.splitlines():
+                if line.strip():
+                    print(f"::add-mask::{line}")
+            delim = "SBPDS_EOF_" + os.urandom(8).hex()
+            env.write(f"{name}<<{delim}\n{value}\n{delim}\n")
+        for var in os.environ["VARS"].split():
+            put(f"TF_VAR_{var}", secrets[f"TF_{prefix}_{var.upper()}"])
+        if os.environ["CLOUD"] == "oci":
+            home = pathlib.Path.home() / ".oci"
+            home.mkdir(mode=0o700, exist_ok=True)
+            key = home / "key.pem"
+            key.write_text(secrets[f"OCI_{prefix}_KEY"].strip() + "\n")
+            key.chmod(0o600)
+            cfg = home / "config"
+            cfg.write_text("[DEFAULT]\n" + "".join(f"{k}={v}\n" for k, v in {
+                "user": secrets[f"OCI_{prefix}_USER"], "tenancy": secrets[f"OCI_{prefix}_TENANCY"],
+                "fingerprint": secrets[f"OCI_{prefix}_FINGERPRINT"], "key_file": str(key),
+                "region": os.environ["REGION"]}.items()))
+            cfg.chmod(0o600)
+            put("AWS_ACCESS_KEY_ID", secrets[f"TF_{prefix}_STATE_ACCESS_KEY"])        # OCI Object Storage, S3-compatible
+            put("AWS_SECRET_ACCESS_KEY", secrets[f"TF_{prefix}_STATE_SECRET_KEY"])
+        PY
+
+    - if: steps.check.outputs.cloud == 'aws'
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        role-to-assume: ${{ steps.check.outputs.awsRoleArn }}
+        aws-region: ${{ steps.check.outputs.region }}
+    - if: steps.check.outputs.cloud == 'azure'
+      uses: azure/login@v2
+      with:
+        client-id: ${{ steps.check.outputs.azureClientId }}
+        tenant-id: ${{ steps.check.outputs.azureTenantId }}
+        subscription-id: ${{ steps.check.outputs.azureSubscriptionId }}
+    - if: steps.check.outputs.cloud == 'azure'
+      shell: bash
+      env:
+        CLIENT: ${{ steps.check.outputs.azureClientId }}
+        TENANT: ${{ steps.check.outputs.azureTenantId }}
+        SUB: ${{ steps.check.outputs.azureSubscriptionId }}
+      run: |
+        # The azurerm provider and backend sign in with the same GitHub OIDC token.
+        { echo "ARM_USE_OIDC=true"; echo "ARM_CLIENT_ID=$CLIENT"; echo "ARM_TENANT_ID=$TENANT"; echo "ARM_SUBSCRIPTION_ID=$SUB"; } >> "$GITHUB_ENV"
+    - if: steps.check.outputs.cloud == 'gcp'
+      uses: google-github-actions/auth@v2
+      with:
+        workload_identity_provider: ${{ steps.check.outputs.gcpWorkloadIdentityProvider }}
+        service_account: ${{ steps.check.outputs.gcpServiceAccount }}
+
+    - uses: actions/checkout@v5
+      with:
+        repository: ${{ inputs.hub-repository }}
+        token: ${{ inputs.hub-token }}
+        path: .sbp-ih
+        fetch-depth: 0
+    - shell: bash
+      env:
+        COMMIT: ${{ steps.check.outputs.hubCommit }}
+      run: git -C .sbp-ih checkout --quiet "$COMMIT" && git -C .sbp-ih log -1 --oneline
+    - uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: ${{ inputs.terraform-version }}
+        terraform_wrapper: false
+
+    - id: plan
+      shell: bash
+      env:
+        SBP_DS: ${{ inputs.sbp-ds }}
+        ENV_REPO: ${{ inputs.env-repo }}
+        CLUSTER: ${{ inputs.cluster }}
+        MODULE: .sbp-ih/${{ steps.check.outputs.module }}
+        MODE: ${{ inputs.mode }}
+        REGION: ${{ steps.check.outputs.region }}
+      run: |
+        set -euo pipefail
+        work=$RUNNER_TEMP/tf; mkdir -p "$work"
+        python3 "$SBP_DS/generator/infra.py" prepare "$ENV_REPO" "$CLUSTER" "$MODULE"
+        terraform -chdir="$MODULE" init -input=false -backend-config=backend.hcl
+        terraform -chdir="$MODULE" plan -input=false -lock-timeout=5m -out="$work/tfplan"
+        terraform -chdir="$MODULE" show -json "$work/tfplan" > "$work/plan-full.json"
+        python3 "$SBP_DS/generator/infra.py" summarize "$work/plan-full.json" "$work/summary.json" \
+          --markdown "$work/summary.md" --cluster "$CLUSTER"
+        python3 - "$work/summary.json" >> "$GITHUB_OUTPUT" <<'PY'
+        import json, sys
+        s = json.load(open(sys.argv[1]))
+        print("counts=" + json.dumps(s["counts"]))
+        print("destroys=" + str(s["destroysOrReplaces"]))
+        print("protected=" + str(len(s["protected"])))
+        PY
+        echo "markdown=$work/summary.md" >> "$GITHUB_OUTPUT"
+        cat "$work/summary.md" >> "$GITHUB_STEP_SUMMARY"
+        if [[ "$MODE" == plan ]]; then
+          cp "$work/summary.json" "$ENV_REPO/infra/$CLUSTER/plan.json"
+        else
+          python3 "$SBP_DS/generator/infra.py" compare "$ENV_REPO/infra/$CLUSTER/plan.json" "$work/plan-full.json"
+          terraform -chdir="$MODULE" apply -input=false -lock-timeout=5m "$work/tfplan"
+        fi
+
+    - if: always()
+      shell: bash
+      run: |
+        # The binary plan and its JSON hold secret values: never left behind.
+        rm -rf "$RUNNER_TEMP/tf/tfplan" "$RUNNER_TEMP/tf/plan-full.json" ~/.oci .sbp-ih

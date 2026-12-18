@@ -13,6 +13,7 @@ data:
           repository: {{ $b.repository | quote }}
           branch: {{ $b.branch | default "main" | quote }}
           workflow: {{ $b.workflow | default "release.yml" | quote }}
+          terraformWorkflow: {{ $b.terraformWorkflow | default "terraform.yml" | quote }}
       {{- with $b.argocd }}
           argocd:
             url: {{ .url | quote }}

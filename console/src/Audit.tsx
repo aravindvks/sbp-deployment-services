@@ -24,7 +24,7 @@ export function Audit({ api, bank, tick }: { api: Api; bank: string; tick: numbe
       <div className="panel flush">
         <table className="table">
           <thead>
-            <tr><th>When</th><th>Who</th><th>What</th><th>Environment</th><th>Release</th><th>Pull request</th><th>Detail</th></tr>
+            <tr><th>When</th><th>Who</th><th>What</th><th>Where</th><th>Release</th><th>Pull request</th><th>Detail</th></tr>
           </thead>
           <tbody>
             {events.length === 0 && <tr><td colSpan={7} className="muted">Nothing yet.</td></tr>}
@@ -33,7 +33,7 @@ export function Audit({ api, bank, tick }: { api: Api; bank: string; tick: numbe
                 <td className="nowrap">{when(e.at)}</td>
                 <td>{e.actor}</td>
                 <td><span className={e.action === 'MERGED' ? 'badge ok' : e.action.includes('REFUSED') || e.action.includes('FAILED') || e.action === 'REJECTED' ? 'badge bad' : 'badge'}>{LABEL[e.action] ?? e.action}</span></td>
-                <td>{e.environment ?? '—'}</td>
+                <td>{e.environment ?? (e.cluster ? `cluster ${e.cluster}` : '—')}</td>
                 <td className="num">{e.release ?? '—'}</td>
                 <td>{e.pull ? `#${e.pull}` : '—'}</td>
                 <td className="detail">{e.detail}</td>

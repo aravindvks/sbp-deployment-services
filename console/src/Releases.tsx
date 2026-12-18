@@ -15,7 +15,7 @@ export function Releases({ api, bank, pulls, canApprove, me, say, refresh }: {
     setBusy(p.number);
     try {
       const r = await api.merge(bank, p.number);
-      say(r.merged ? { kind: 'ok', text: `#${p.number} merged: Argo CD deploys it to ${p.environment}.` }
+      say(r.merged ? { kind: 'ok', text: `#${p.number} merged: ${p.kind === 'infra' ? `the Terraform runner applies it to ${p.cluster}` : `Argo CD deploys it to ${p.environment}`}.` }
         : { kind: 'bad', text: `#${p.number} not merged: ${r.reasons.join('; ')}` });
     } catch (e) {
       say({ kind: 'bad', text: (e as Error).message });
@@ -27,19 +27,27 @@ export function Releases({ api, bank, pulls, canApprove, me, say, refresh }: {
   return (
     <section className="stack">
       <div className="row between">
-        <h1>Releases waiting</h1>
+        <h1>Waiting for approval</h1>
         <button className="btn" onClick={refresh}>Refresh</button>
       </div>
-      {pulls.length === 0 && <div className="panel"><p className="muted">No release is waiting for approval.</p></div>}
+      {pulls.length === 0 && <div className="panel"><p className="muted">Nothing is waiting for approval.</p></div>}
       {pulls.map((p) => (
-        <article key={p.number} className="panel stack" aria-label={`Release pull request ${p.number}`}>
+        <article key={p.number} className="panel stack" aria-label={`Pull request ${p.number}`}>
           <div className="row between">
             <h2>{p.title}</h2>
             <State p={p} />
           </div>
+          {p.kind === 'infra' && p.protectedDestroys > 0 && (
+            <p className="notice bad" role="note">This plan deletes or replaces data or platform resources: two approvers are needed. Read the plan on GitHub first.</p>
+          )}
           <dl className="facts">
-            <dt>Environment</dt><dd>{p.environment}</dd>
-            <dt>Hub commit</dt><dd className="mono">{short(p.commit)}</dd>
+            {p.kind === 'infra' ? (
+              <><dt>Cluster</dt><dd>{p.cluster} <span className="badge">infrastructure</span></dd>
+                <dt>Deletes or replaces</dt><dd className="num">{p.destroys}</dd></>
+            ) : (
+              <><dt>Environment</dt><dd>{p.environment}</dd>
+                <dt>Hub commit</dt><dd className="mono">{short(p.commit)}</dd></>
+            )}
             <dt>Requested by</dt>
             <dd>{p.requester ?? 'unknown'}{!p.requestedThroughSbpDs && <span className="badge bad">not through SBP-DS</span>}</dd>
             <dt>Approved by</dt>
@@ -91,7 +99,9 @@ function Decide({ api, bank, act, onClose, onDone }: {
       if (act.kind === 'approve') {
         const r = await api.approve(bank, p.number, text.trim());
         onDone(r.merged
-          ? { kind: 'ok', text: `Approved and merged #${p.number}: Argo CD deploys ${p.release} to ${p.environment}.` }
+          ? { kind: 'ok', text: p.kind === 'infra'
+            ? `Approved and merged #${p.number}: the Terraform runner applies exactly this plan to ${p.cluster}.`
+            : `Approved and merged #${p.number}: Argo CD deploys ${p.release} to ${p.environment}.` }
           : { kind: 'ok', text: `Approved #${p.number}. ${r.waitingForWindow ? `It merges when the change window opens (${when(r.windowOpens)}).` : r.reasons.join('; ')}` });
       } else {
         await api.reject(bank, p.number, text.trim());
@@ -106,11 +116,11 @@ function Decide({ api, bank, act, onClose, onDone }: {
   return (
     <Dialog title={act.kind === 'approve' ? `Approve #${p.number}` : `Reject #${p.number}`} onClose={onClose}
       onSubmit={submit} submit={act.kind === 'approve' ? 'Approve' : 'Reject'} busy={busy} error={error}>
-      <p>{p.title} (hub <span className="mono">{short(p.commit)}</span>), requested by {p.requester}.</p>
+      <p>{p.title}{p.kind === 'release' && <> (hub <span className="mono">{short(p.commit)}</span>)</>}, requested by {p.requester}.</p>
       <label className="field">{act.kind === 'approve' ? 'Comment (optional)' : 'Reason'}
         <textarea rows={3} value={text} onChange={(e) => setText(e.target.value)} />
       </label>
-      {act.kind === 'approve' && <p className="small muted">If the gates allow, approving merges the pull request and Argo CD deploys it.</p>}
+      {act.kind === 'approve' && <p className="small muted">If the gates allow, approving merges the pull request: {p.kind === 'infra' ? 'the Terraform runner applies the plan' : 'Argo CD deploys it'}.</p>}
     </Dialog>
   );
 }

@@ -16,14 +16,16 @@ Design: *SBP Deployment Services (SBP-DS) – Design v0.1*.
 | 4 (part) | Release workflow: build and push only what an environment's registry lacks, then a release pull request; promote and roll back the same way | Done (OIDC push on AWS, Azure, Google Cloud needs hub PR #49) |
 | 3, 4 | CLI (`sbp-ds`) and control plane: requests, gates (approvers, four eyes, change windows), merges, audit trail | Done, not yet run against real GitHub ([docs/control-plane.md](docs/control-plane.md)) |
 | 5 | Web console (environments, releases waiting, audit trail), served by the control plane; Helm chart for both | Done, not yet run against real GitHub |
-| 6, 7, 9, 10 | Terraform runner, progressive rollout, SBP-QA, DR drills | Not started |
+| 6 | Terraform runner: plan as a pull request (summary and fingerprint, no values), named approval (two for deletes of data or platform resources), apply exactly the approved plan | Done, not yet run against a real cloud ([docs/terraform-runner.md](docs/terraform-runner.md)) |
+| 7, 9, 10 | Progressive rollout, SBP-QA, DR drills | Not started |
 
 ## Layout
 
 | Path | What | Language |
 | --- | --- | --- |
-| `generator/` | bank profile to Helm values and Argo CD files; release planner | Python (PyYAML) |
+| `generator/` | bank profile to Helm values and Argo CD files; release planner; Terraform runner checks and plan summary | Python (PyYAML) |
 | `actions/release/` | the release workflow's steps | GitHub Actions |
+| `actions/terraform/` | the Terraform runner's steps | GitHub Actions |
 | `core/` | the gates: approvals, change windows, release pull requests | Java 21, JDK only |
 | `control-plane/` | requests, approvals, merges, audit; GitHub and Argo CD | Java 21, Spring Boot 3.3, PostgreSQL 16 |
 | `cli/` | `sbp-ds`, the command line | Java 21, JDK only |
