@@ -438,3 +438,42 @@ spec:
         duration: 30s
         factor: 2
         maxDuration: 10m
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: sample-bank-uk-nonprod-argo-rollouts
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: sbp
+    sbp.sutherland/bank: sample-bank-uk
+    sbp.sutherland/addon: argo-rollouts
+  annotations:
+    argocd.argoproj.io/sync-wave: '-2'
+spec:
+  project: sbp-sample-bank-uk-nonprod-platform
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argo-rollouts
+  source:
+    repoURL: https://argoproj.github.io/argo-helm
+    chart: argo-rollouts
+    targetRevision: 2.44.1
+    helm:
+      releaseName: argo-rollouts
+      valuesObject:
+        dashboard:
+          enabled: false
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+    - CreateNamespace=true
+    - ServerSideApply=true
+    retry:
+      limit: 10
+      backoff:
+        duration: 30s
+        factor: 2
+        maxDuration: 10m

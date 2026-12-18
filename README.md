@@ -17,7 +17,8 @@ Design: *SBP Deployment Services (SBP-DS) – Design v0.1*.
 | 3, 4 | CLI (`sbp-ds`) and control plane: requests, gates (approvers, four eyes, change windows), merges, audit trail | Done, not yet run against real GitHub ([docs/control-plane.md](docs/control-plane.md)) |
 | 5 | Web console (environments, releases waiting, audit trail), served by the control plane; Helm chart for both | Done, not yet run against real GitHub |
 | 6 | Terraform runner: plan as a pull request (summary and fingerprint, no values), named approval (two for deletes of data or platform resources), apply exactly the approved plan | Done, not yet run against a real cloud ([docs/terraform-runner.md](docs/terraform-runner.md)) |
-| 7, 9, 10 | Progressive rollout, SBP-QA, DR drills | Not started |
+| 7 | Progressive rollout: Argo Rollouts canaries over the hub's own Deployments, checked against the service's errors and the journey SLOs between steps; automatic rollback | Done, not yet run on a real cluster ([docs/progressive-rollout.md](docs/progressive-rollout.md)) |
+| 9, 10 | SBP-QA, DR drills | Not started |
 
 ## Layout
 

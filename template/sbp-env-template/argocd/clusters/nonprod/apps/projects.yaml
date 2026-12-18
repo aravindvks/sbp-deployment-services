@@ -60,6 +60,7 @@ spec:
   description: 'SBP for Sample Bank UK, cluster nonprod: the cluster add-ons, at the
     pinned chart versions SBP-DS generates'
   sourceRepos:
+  - https://argoproj.github.io/argo-helm
   - https://aws.github.io/eks-charts
   - https://github.com/aravindvks/sbp-env-sample-bank-uk
   - https://go.temporal.io/helm-charts
@@ -74,6 +75,8 @@ spec:
     namespace: temporal
   - server: https://kubernetes.default.svc
     namespace: observability
+  - server: https://kubernetes.default.svc
+    namespace: argo-rollouts
   - server: https://kubernetes.default.svc
     namespace: pbp-demo
   - server: https://kubernetes.default.svc

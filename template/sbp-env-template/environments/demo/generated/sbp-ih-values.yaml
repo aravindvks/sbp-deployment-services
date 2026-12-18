@@ -38,7 +38,7 @@ services:
     port: 8086
   bff:
     cpu: 250m
-    max: 2
+    max: 1
     memory: 768Mi
     min: 1
     port: 8080
@@ -65,7 +65,7 @@ services:
     scaleCpu: 60
   mapping-service:
     cpu: 250m
-    max: 2
+    max: 1
     memory: 768Mi
     min: 1
     port: 8082
@@ -98,7 +98,7 @@ services:
     port: 8090
   web:
     cpu: 100m
-    max: 2
+    max: 1
     memory: 128Mi
     min: 1
     port: 80
