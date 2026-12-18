@@ -38,7 +38,8 @@ public class BankReader {
     }
 
     public List<EnvironmentState> environments(Bank bank) {
-        String profileBank = String.valueOf(yaml(bank, "bank-profile.yaml", bank.branch()).getOrDefault("bank", bank.id()));
+        Object named = yaml(bank, "bank-profile.yaml", bank.branch()).get("bank");
+        String profileBank = named == null ? bank.id() : String.valueOf(named);
         List<EnvironmentState> out = new ArrayList<>();
         for (String env : github.folders(bank.repository(), "environments", bank.branch())) {
             if (!EnvironmentRules.ENVIRONMENTS.contains(env)) {
