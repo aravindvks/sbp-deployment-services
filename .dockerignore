@@ -1,0 +1,6 @@
+console/node_modules
+console/dist
+core/build
+cli/build
+.gradle
+**/__pycache__

@@ -12,6 +12,10 @@ spring:
     password: ${SBP_DS_DB_PASSWORD:}
   flyway:
     enabled: true
+  web:
+    resources:
+      # The web console (console/, built into the image at /app/console).
+      static-locations: classpath:/static/,file:${SBP_DS_CONSOLE_DIR:/app/console/}
   security:
     oauth2:
       resourceserver:
@@ -25,6 +29,9 @@ sbp-ds:
   identity:
     username-claim: ${SBP_DS_USERNAME_CLAIM:preferred_username}
     roles-claim: ${SBP_DS_ROLES_CLAIM:roles}
+  console:
+    client-id: ${SBP_DS_CONSOLE_CLIENT_ID:sbp-ds-console}
+    scope: openid profile
   merge-check-interval: PT5M
   banks: []
 

@@ -52,6 +52,22 @@ Sign-in uses the device flow: the CLI shows a link and code, and the person sign
 provider needs a public client (`sbp-ds-cli`) with the device grant on. The token is kept in `~/.config/sbp-ds/token`
 (readable by the user only). `--json` prints the control plane's answers as they come.
 
+## The web console (step 5)
+
+The control plane serves it at its own address (`/`). Three views:
+
+- **Environments**: what Git says each environment runs (release, hub commit), Argo CD's sync and health when the
+  bank's Argo CD is connected, and each environment's gates. A releaser can release, promote or roll back from here.
+- **Releases**: the release pull requests waiting, who asked, who approved, and what each still needs (an approval,
+  a change window). An approver can approve, reject, or merge once the window is open.
+- **Audit trail**: every request, approval, refusal, rejection and merge.
+
+It holds no rules: every check is the control plane's, and its refusals are shown as they come. Sign-in is the
+bank's identity provider with authorization code and PKCE, as a public client (`sbp-ds-console`, redirect URI the
+console's address). The page may connect only to the control plane and the identity provider (Content-Security-Policy).
+
+Local development: `cd console && npm install && npm run dev` (port 3100, calls the control plane on :8080).
+
 ## API
 
 | Method and path | Role |
@@ -64,7 +80,10 @@ Errors are problem+json with a `detail` a person can act on.
 
 ## Running it
 
-One control plane per bank (it can serve several). Java 21, PostgreSQL 16.
+One control plane per bank (it can serve several). Java 21, PostgreSQL 16. One image holds the control plane and
+the console (`control-plane/Dockerfile`); the chart `deploy/helm/sbp-ds-control-plane` deploys it, so Argo CD can
+keep it in step with Git like everything else. The chart's ExternalSecret takes its two credentials from the
+cluster's vault (`sbp-ds-db-password`, `sbp-ds-github-token`); nothing secret is in its values.
 
 | Setting | Value |
 | --- | --- |
@@ -81,6 +100,8 @@ only the control plane's identity to merge. Otherwise someone with write access 
 
 ## Not run yet
 
-The CLI and the gates are tested locally and in CI (unit tests; the CLI against a fake control plane). The control
+The CLI and the gates are tested locally and in CI (unit tests; the CLI against a fake control plane). The console
+is tested locally and in CI (8 tests with the API faked) and was checked in a browser with sample data. The chart
+renders in CI only. The control
 plane's API is tested in CI against PostgreSQL with GitHub and sign-in faked. Never run against real GitHub, a real
 identity provider or Argo CD. The CLI is a Java program; a native binary (GraalVM) is a later step.

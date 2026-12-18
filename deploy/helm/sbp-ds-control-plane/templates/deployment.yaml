@@ -1,0 +1,60 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "sbpds.name" . }}
+  labels:
+    {{- include "sbpds.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "sbpds.name" . }}
+  template:
+    metadata:
+      labels:
+        {{- include "sbpds.labels" . | nindent 8 }}
+      annotations:
+        checksum/banks: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: control-plane
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - {name: http, containerPort: 8080}
+          env:
+            - {name: SBP_DS_ISSUER_URI, value: {{ .Values.identity.issuerUri | quote }}}
+            - {name: SBP_DS_ROLES_CLAIM, value: {{ .Values.identity.rolesClaim | quote }}}
+            - {name: SBP_DS_USERNAME_CLAIM, value: {{ .Values.identity.usernameClaim | quote }}}
+            - {name: SBP_DS_CONSOLE_CLIENT_ID, value: {{ .Values.identity.consoleClientId | quote }}}
+            - {name: SBP_DS_DB_URL, value: {{ .Values.database.url | quote }}}
+            - {name: SBP_DS_DB_USER, value: {{ .Values.database.user | quote }}}
+            - {name: SPRING_CONFIG_ADDITIONAL_LOCATION, value: "file:/config/"}
+          envFrom:
+            - secretRef:
+                name: {{ .Values.secretName }}
+          volumeMounts:
+            - {name: banks, mountPath: /config, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+          readinessProbe:
+            httpGet: {path: /actuator/health/readiness, port: http}
+            initialDelaySeconds: 15
+          livenessProbe:
+            httpGet: {path: /actuator/health/liveness, port: http}
+            initialDelaySeconds: 60
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+      volumes:
+        - name: banks
+          configMap:
+            name: {{ include "sbpds.name" . }}
+        - name: tmp
+          emptyDir: {}
