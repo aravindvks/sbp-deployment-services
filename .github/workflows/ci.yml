@@ -26,6 +26,23 @@ jobs:
           pip install pyyaml==6.0.2
           python3 -c "import yaml; a = yaml.safe_load(open('actions/release/action.yml')); assert a['runs']['using'] == 'composite'; print(len(a['runs']['steps']), 'steps')"
 
+  # The CLI, the control plane and the gates they share (core): compile, unit tests, and the control plane's API
+  # against PostgreSQL 16 (Testcontainers).
+  java:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+      - run: ./gradlew build --no-daemon
+      - name: The CLI runs
+        run: |
+          ./gradlew :cli:installDist --no-daemon -q
+          cli/build/install/sbp-ds/bin/sbp-ds --help | head -3
+
   # Renders the hub chart with the generated values, as Argo CD will. Needs read access to the hub repository:
   # a fine-grained token in the secret SBP_IH_READ_TOKEN. Without it the job says so and passes.
   helm-render:

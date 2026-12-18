@@ -1,0 +1,10 @@
+plugins {
+    // Downloads a Java 21 toolchain if the machine has a different JDK.
+    id 'org.gradle.toolchains.foojay-resolver-convention' version '0.8.0'
+}
+
+rootProject.name = 'sbp-deployment-services'
+
+include 'core'            // the gates: approvals, change windows, release pull requests (no dependencies)
+include 'control-plane'   // Spring Boot: requests, approvals, merges, audit; talks to GitHub and Argo CD
+include 'cli'             // sbp-ds: the command line, a client of the control plane (JDK only)

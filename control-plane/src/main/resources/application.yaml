@@ -1,0 +1,39 @@
+# SBP-DS control plane. Deployment settings come from the environment (and a mounted file for the banks list):
+#   SBP_DS_DB_URL, SBP_DS_DB_USER, SBP_DS_DB_PASSWORD   PostgreSQL 16
+#   SBP_DS_ISSUER_URI                                   the identity provider (Keycloak realm or Entra ID tenant)
+#   SBP_DS_GITHUB_TOKEN                                 the control plane's GitHub credential (from the vault)
+#   SPRING_CONFIG_ADDITIONAL_LOCATION=file:/config/     banks.yaml with sbp-ds.banks (see docs/control-plane.md)
+spring:
+  application:
+    name: sbp-ds-control-plane
+  datasource:
+    url: ${SBP_DS_DB_URL:jdbc:postgresql://localhost:5432/sbpds}
+    username: ${SBP_DS_DB_USER:sbpds}
+    password: ${SBP_DS_DB_PASSWORD:}
+  flyway:
+    enabled: true
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          issuer-uri: ${SBP_DS_ISSUER_URI}
+
+sbp-ds:
+  github:
+    api-url: ${SBP_DS_GITHUB_API:https://api.github.com}
+    token: ${SBP_DS_GITHUB_TOKEN:}
+  identity:
+    username-claim: ${SBP_DS_USERNAME_CLAIM:preferred_username}
+    roles-claim: ${SBP_DS_ROLES_CLAIM:roles}
+  merge-check-interval: PT5M
+  banks: []
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
