@@ -46,6 +46,7 @@ and says why.
 | `charts` | This environment's chart registry, in place of `sbp-ds.yaml`'s | same rules; one per cluster |
 | `ci` | Who the release workflow pushes images and the chart as: AWS `awsRoleArn`; Azure `azureClientId`, `azureSubscriptionId`; Google Cloud `gcpWorkloadIdentityProvider`, `gcpServiceAccount` | identifiers from the hub's Terraform (`release_github_repository`), never credentials; needed to release on AWS, Azure and Google Cloud; not on OCI (secrets `OCIR_USERNAME`, `OCIR_TOKEN`); see [release.md](release.md) |
 | `web` | `identityUrl`, `grafanaUrl`: the sign-in and Grafana addresses built into the web image | default the dev port-forwards (`http://localhost:8180`, `:3001`); https in production and DR; equal for environments sharing a registry |
+| `rollout` | Progressive rollout (step 7): `services` (hub services released step by step), `steps` (default `[20, 50]` per cent), `pauseMinutes` (default 5), `maxErrorRatio` (default 0.02) | needs the in-cluster observability stack; services must be deployed for the bank's modules; see [progressive-rollout.md](progressive-rollout.md) |
 | `approvers`, `changeWindows` | Production gates | two or more approvers for production and DR; windows used from step 4 |
 
 ## environments/&lt;env&gt;/release.yaml (kind: Release)

@@ -75,6 +75,7 @@ ADDON_CHARTS = {
     "loki": ("https://grafana.github.io/helm-charts", "loki", "7.7.0"),
     "promtail": ("https://grafana.github.io/helm-charts", "promtail", "6.17.1"),
     "otel-collector": ("https://open-telemetry.github.io/opentelemetry-helm-charts", "opentelemetry-collector", "0.185.0"),
+    "argo-rollouts": ("https://argoproj.github.io/argo-helm", "argo-rollouts", "2.44.1"),
 }
 ADDON_KEYS = ["temporal", "o11yStack", "loadBalancerController"]
 IN_CLUSTER = "https://kubernetes.default.svc"
@@ -191,6 +192,7 @@ def validate_env(e, name, profile, where):
     if profile["market"] in UPCOMING_MARKETS:
         need(target == "simulator", where, f"market '{profile['market']}' is upcoming: simulators only")
     validate_release_settings(e, name, where)
+    validate_rollout(e, profile, where)
 
 
 # The release workflow's push identity, per cloud: identifiers from the hub's Terraform, never credentials.
@@ -229,6 +231,45 @@ def validate_release_settings(e, name, where):
         for k in WEB_DEFAULTS:
             need(str(web.get(k, "")).startswith("https://"), where,
                  f"production and DR need web.{k} on https (the default is a dev port-forward)")
+
+
+# Progressive rollout (step 7): the hub services a release reaches step by step, the steps, and the checks.
+ROLLOUT_SERVICES = ["bff", "orchestrator", "mapping-service", "ehi-responder", "essence-adapter", "thredd-adapter",
+                    "atfinity-adapter", "credit-adapter", "recon-service", "web"]
+SERVICE_MODULES = {"credit-adapter": ["creditcards"], "recon-service": ["recon"],
+                   "thredd-adapter": ["cards", "creditcards"], "ehi-responder": ["cards", "creditcards"]}
+ROLLOUT_DEFAULTS = {"steps": [20, 50], "pauseMinutes": 5, "maxErrorRatio": 0.02}
+PROMETHEUS = "http://kube-prometheus-stack-prometheus.observability:9090"
+
+
+def rollout_of(e):
+    r = e.get("rollout")
+    return None if not r else {**ROLLOUT_DEFAULTS, **r}
+
+
+def validate_rollout(e, profile, where):
+    r = e.get("rollout")
+    if r is None:
+        return
+    need(isinstance(r, dict), where, "rollout must be a mapping")
+    extra = sorted(set(r) - {"services", "steps", "pauseMinutes", "maxErrorRatio"})
+    need(not extra, where, f"unknown rollout settings {extra}")
+    svcs = r.get("services")
+    need(isinstance(svcs, list) and svcs and len(set(svcs)) == len(svcs), where,
+         "rollout.services must list the hub services to release step by step, each once")
+    unknown = [x for x in svcs if x not in ROLLOUT_SERVICES]
+    need(not unknown, where, f"rollout.services: unknown {unknown}; the hub's are {ROLLOUT_SERVICES}")
+    off = [x for x in svcs if x in SERVICE_MODULES and not any(m in profile["modules"] for m in SERVICE_MODULES[x])]
+    need(not off, where, f"rollout.services: {off} are not deployed for this bank's modules")
+    steps = r.get("steps", ROLLOUT_DEFAULTS["steps"])
+    need(isinstance(steps, list) and steps and all(isinstance(x, int) and 0 < x < 100 for x in steps)
+         and steps == sorted(set(steps)), where, "rollout.steps must be rising percentages between 1 and 99, like [20, 50]")
+    pause = r.get("pauseMinutes", ROLLOUT_DEFAULTS["pauseMinutes"])
+    need(isinstance(pause, int) and 1 <= pause <= 60, where, "rollout.pauseMinutes must be 1 to 60")
+    ratio = r.get("maxErrorRatio", ROLLOUT_DEFAULTS["maxErrorRatio"])
+    need(isinstance(ratio, (int, float)) and 0 < ratio < 1, where, "rollout.maxErrorRatio must be between 0 and 1, like 0.02")
+    need(addons_of(e, profile)["o11yStack"], where,
+         "rollout needs the in-cluster observability stack (addons.o11yStack): its checks read the cluster's Prometheus")
 
 
 def web_urls(e):
@@ -358,7 +399,16 @@ def size_overrides(size, hub_values_demo):
     return {}
 
 
-def ih_values(profile, env, release, hub_values_demo):
+def service_sizes(size, hub_values, hub_values_demo):
+    """Each hub service's min, max and CPU target for this size: the chart's defaults, then the demo sizing if small."""
+    out = {k: dict(v) for k, v in (hub_values.get("services") or {}).items()}
+    if size == "small":
+        for k, v in (hub_values_demo.get("services") or {}).items():
+            out.setdefault(k, {}).update(v)
+    return out
+
+
+def ih_values(profile, env, release, hub_values_demo, hub_values=None):
     target = env["partnerTargets"]
     config = {"PBP_MARKET": profile["market"], "PBP_BANK_CODE": profile["bankCode"]}
     for role, (_, setting, needed_by) in PARTNERS.items():
@@ -366,6 +416,13 @@ def ih_values(profile, env, release, hub_values_demo):
             config[setting] = target
     config.update({k: str(v) for k, v in (env.get("config") or {}).items()})
     services = size_overrides(env["size"], hub_values_demo)
+    r = rollout_of(env)
+    if r:
+        # Argo Rollouts scales these: the chart's autoscaler would fight it, so SBP-DS makes one for the Rollout.
+        sizes = service_sizes(env["size"], hub_values or default_hub_values(), hub_values_demo)
+        for svc in r["services"]:
+            services.setdefault(svc, {})
+            services[svc]["max"] = sizes.get(svc, {}).get("min", 1)
     services.setdefault("vendor-simulator", {})
     services["vendor-simulator"]["enabled"] = target == "simulator"
     externals = {"enabled": True, "secretStore": SECRET_STORES[env["cloud"]]}
@@ -472,11 +529,81 @@ def argocd_application(profile, settings, env, release):
             ],
             "syncPolicy": {
                 "automated": {"prune": True, "selfHeal": True},
-                "syncOptions": ["CreateNamespace=true", "ServerSideApply=true"],
+                "syncOptions": ["CreateNamespace=true", "ServerSideApply=true"]
+                + (["RespectIgnoreDifferences=true"] if rollout_of(env) else []),
                 "retry": {"limit": 5, "backoff": {"duration": "30s", "factor": 2, "maxDuration": "10m"}},
             },
+            # Argo Rollouts scales the hub's Deployments down as their Rollouts take over: Git does not own replicas.
+            **({"ignoreDifferences": [{"group": "apps", "kind": "Deployment", "jsonPointers": ["/spec/replicas"]}]}
+               if rollout_of(env) else {}),
         },
     }
+
+
+def rollouts_app(profile, settings, env):
+    """The Argo CD Application for one environment's Rollouts, after the hub's own (sync wave 1)."""
+    name = env["environment"]
+    return {
+        "apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
+        "metadata": {"name": f"{profile['bank']}-{name}-rollouts", "namespace": "argocd",
+                     "labels": labels(profile, **{"sbp.sutherland/environment": name, "sbp.sutherland/product": "rollouts"}),
+                     "annotations": {"argocd.argoproj.io/sync-wave": "1"}},
+        "spec": {
+            "project": f"sbp-{profile['bank']}-{env_cluster(env)}",
+            "destination": {"server": IN_CLUSTER, "namespace": env_namespace(env)},
+            "source": {"repoURL": settings["envRepo"]["url"], "targetRevision": settings["envRepo"]["revision"],
+                       "path": in_repo(settings, "argocd", "clusters", env_cluster(env), "rollouts", name)},
+            "syncPolicy": {"automated": {"prune": True, "selfHeal": True}, "syncOptions": ["ServerSideApply=true"]},
+        },
+    }
+
+
+def rollout_manifests(profile, env, hub_values, hub_values_demo):
+    """Rollouts that take over the hub's Deployments (workloadRef) and release them step by step, the checks between
+    steps (the service's error ratio in this namespace, and the journeys' SLO burn), and autoscalers for the Rollouts.
+    A failed check aborts the Rollout: Argo Rollouts goes back to the stable version by itself."""
+    r = rollout_of(env)
+    ns = env_namespace(env)
+    sizes = service_sizes(env["size"], hub_values, hub_values_demo)
+    meta = lambda name: {"name": name, "namespace": ns, "labels": labels(profile, **{"sbp.sutherland/environment": env["environment"]})}
+    steps = []
+    for w in r["steps"]:
+        steps += [{"setWeight": w}, {"pause": {"duration": f"{r['pauseMinutes']}m"}}]
+    errors = ('(sum(rate(http_server_requests_seconds_count{namespace="%s",application="{{args.service}}",status=~"5.."}[2m]))'
+              ' / clamp_min(sum(rate(http_server_requests_seconds_count{namespace="%s",application="{{args.service}}"}[2m])), 0.000001))'
+              ' or vector(0)') % (ns, ns)
+    # 14.4 times the 0.5% error budget: the hub's fast-burn alert (slo-rules.yml). NaN (no traffic) is dropped.
+    burn = "max(slo:error_ratio:rate5m >= 0) or vector(0)"
+    docs = [{
+        "apiVersion": "argoproj.io/v1alpha1", "kind": "AnalysisTemplate", "metadata": meta("sbp-canary"),
+        "spec": {"args": [{"name": "service"}], "metrics": [
+            {"name": "http-error-ratio", "interval": "1m", "failureLimit": 1,
+             "successCondition": f"result[0] < {r['maxErrorRatio']}", "provider": {"prometheus": {"address": PROMETHEUS, "query": errors}}},
+            {"name": "journey-slo-fast-burn", "interval": "1m", "failureLimit": 1,
+             "successCondition": "result[0] < 0.072", "provider": {"prometheus": {"address": PROMETHEUS, "query": burn}}},
+        ]},
+    }]
+    for svc in r["services"]:
+        size = sizes.get(svc, {})
+        lo, hi = int(size.get("min", 1)), int(size.get("max", size.get("min", 1)))
+        docs.append({
+            "apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout", "metadata": meta(svc),
+            "spec": {"replicas": lo, "revisionHistoryLimit": 3,
+                     "selector": {"matchLabels": {"app.kubernetes.io/name": svc}},
+                     "workloadRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": svc, "scaleDown": "progressively"},
+                     "strategy": {"canary": {"steps": steps, "analysis": {
+                         "templates": [{"templateName": "sbp-canary"}], "startingStep": 1,
+                         "args": [{"name": "service", "value": svc}]}}}},
+        })
+        if hi > lo:
+            docs.append({
+                "apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler", "metadata": meta(f"{svc}-rollout"),
+                "spec": {"scaleTargetRef": {"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout", "name": svc},
+                         "minReplicas": lo, "maxReplicas": hi,
+                         "metrics": [{"type": "Resource", "resource": {"name": "cpu", "target": {
+                             "type": "Utilization", "averageUtilization": int(size.get("scaleCpu", 70))}}}]},
+            })
+    return docs
 
 
 def env_namespace(env):
@@ -779,9 +906,12 @@ def platform_project(profile, settings, envs):
                              "labels": labels(profile)},
                 "spec": {"description": f"SBP for {profile['name']}, cluster {cluster}: the cluster add-ons, at the "
                                         "pinned chart versions SBP-DS generates",
-                         "sourceRepos": sorted({r for r, _, _ in ADDON_CHARTS.values()} | {settings["envRepo"]["url"]}),
+                         "sourceRepos": sorted({r for n, (r, _, _) in ADDON_CHARTS.items()
+                                                if n != "argo-rollouts" or any(rollout_of(e) for e in envs)}
+                                               | {settings["envRepo"]["url"]}),
                          "destinations": [{"server": IN_CLUSTER, "namespace": ns}
                                           for ns in ["kube-system", "temporal", "observability"]
+                                          + (["argo-rollouts"] if any(rollout_of(e) for e in envs) else [])
                                           + [env_namespace(e) for e in envs]],
                          # Charts with CRDs, cluster roles and webhooks (the Prometheus Operator, the controller).
                          "clusterResourceWhitelist": [{"group": "*", "kind": "*"}]}}
@@ -804,6 +934,8 @@ def cluster_addons(profile, settings, cluster, envs, otel_config):
         apps.append(platform_app(profile, settings, cluster))
     if on["o11yStack"]:
         apps += o11y_stack(profile, cluster, otel_config)
+    if any(rollout_of(e) for e in envs):
+        apps.append(helm_app(profile, cluster, "argo-rollouts", "argo-rollouts", {"dashboard": {"enabled": False}}, -2))
     return apps, platform
 
 
@@ -824,12 +956,13 @@ def default_otel_config():
     return load(here / "tests" / "fixtures" / "hub" / "otel-collector.yaml")
 
 
-def plan(repo, hub_values_demo, otel_config=None):
+def plan(repo, hub_values_demo, otel_config=None, hub_values=None):
     """Every file generator would write, as {path: text}, plus notes. Raises ProfileError on a bad input."""
     repo = pathlib.Path(repo)
     profile = load(repo / "bank-profile.yaml")
     validate_profile(profile)
     otel_config = otel_config if otel_config is not None else default_otel_config()
+    hub_values = hub_values if hub_values is not None else default_hub_values()
     settings = load(repo / "sbp-ds.yaml")
     validate_settings(settings)
     out, notes, releases, deployed = {}, [], {}, []
@@ -853,7 +986,7 @@ def plan(repo, hub_values_demo, otel_config=None):
         if profile["market"] in UPCOMING_MARKETS:
             notes.append(f"{d.name}: market '{profile['market']}' is upcoming, on simulators")
         gen = d / "generated"
-        out[gen / "sbp-ih-values.yaml"] = render(ih_values(profile, env, rel, hub_values_demo))
+        out[gen / "sbp-ih-values.yaml"] = render(ih_values(profile, env, rel, hub_values_demo, hub_values))
         out[gen / "sbp-o11y-values.yaml"] = render(o11y_values(profile, env))
         deployed.append(env)
         if "sbp-qa" in (rel.get("products") or {}):
@@ -883,6 +1016,10 @@ def plan(repo, hub_values_demo, otel_config=None):
         need(len(set(namespaces)) == len(namespaces), where, "two environments in one cluster need different namespaces")
         base = repo / "argocd" / "clusters" / cluster
         for e in envs:
+            if rollout_of(e):
+                out[base / "apps" / f"rollouts-{e['environment']}.yaml"] = render_all([rollouts_app(profile, settings, e)])
+                out[base / "rollouts" / e["environment"] / "rollouts.yaml"] = render_all(
+                    rollout_manifests(profile, e, hub_values, hub_values_demo))
             out[base / "apps" / f"app-{e['environment']}-sbp-ih.yaml"] = render_all(
                 [argocd_application(profile, settings, e, releases[e["environment"]] if e["environment"] in releases
                                     else load(repo / "environments" / e["environment"] / "release.yaml"))])
@@ -912,6 +1049,11 @@ def no_longer_generated(repo, out):
     produced = {p.resolve() for p in out}
     candidates = sorted([*repo.glob("argocd/**/*.yaml"), *repo.glob("environments/*/generated/*.yaml")])
     return [f for f in candidates if f.resolve() not in produced]
+
+
+def default_hub_values():
+    here = pathlib.Path(__file__).resolve().parent.parent
+    return load(here / "tests" / "fixtures" / "hub" / "values.yaml")
 
 
 def default_hub_values_demo():

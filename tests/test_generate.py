@@ -525,7 +525,8 @@ class Addons(unittest.TestCase):
         files = self.files({"dev": (cloud_env("aws"), release())})
         platform = files["argocd/clusters/dev/apps/projects.yaml"][2]
         self.assertEqual(set(platform["spec"]["sourceRepos"]),
-                         {r for r, _, _ in g.ADDON_CHARTS.values()} | {"https://github.com/aravindvks/sbp-env-sample-bank-uk"})
+                         {r for n, (r, _, _) in g.ADDON_CHARTS.items() if n != "argo-rollouts"}
+                         | {"https://github.com/aravindvks/sbp-env-sample-bank-uk"})
         self.assertEqual({d["namespace"] for d in platform["spec"]["destinations"]}, {"kube-system", "temporal", "observability", "pbp-dev"})
 
 
@@ -617,9 +618,9 @@ class Rules(unittest.TestCase):
         self.assertEqual(sorted(str(p.relative_to(TEMPLATE)) for p in out), [
             f"{NONPROD}/apps/addons.yaml",
             f"{NONPROD}/apps/app-demo-sbp-ih.yaml", f"{NONPROD}/apps/app-dev-sbp-ih.yaml",
-            f"{NONPROD}/apps/projects.yaml", f"{NONPROD}/apps/root.yaml",
+            f"{NONPROD}/apps/projects.yaml", f"{NONPROD}/apps/rollouts-demo.yaml", f"{NONPROD}/apps/root.yaml",
             f"{NONPROD}/bootstrap.yaml", f"{NONPROD}/external-secrets-values.yaml",
-            f"{NONPROD}/platform/setup.yaml",
+            f"{NONPROD}/platform/setup.yaml", f"{NONPROD}/rollouts/demo/rollouts.yaml",
             "environments/demo/generated/sbp-ih-values.yaml", "environments/demo/generated/sbp-o11y-values.yaml",
             "environments/dev/generated/sbp-ih-values.yaml", "environments/dev/generated/sbp-o11y-values.yaml"])
         self.assertIn("prod: planned, nothing generated", notes)
