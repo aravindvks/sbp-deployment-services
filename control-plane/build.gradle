@@ -3,6 +3,13 @@
 // pull request when the gates allow; Argo CD deploys. It never handles a bank's secrets.
 apply plugin: 'org.springframework.boot'
 
+// Testcontainers 1.21.4 or later: Docker Engine 29 (on GitHub's runners) refuses the API version older ones use.
+dependencyManagement {
+    imports {
+        mavenBom 'org.testcontainers:testcontainers-bom:1.21.4'
+    }
+}
+
 dependencies {
     implementation project(':core')
     implementation 'org.springframework.boot:spring-boot-starter-web'
