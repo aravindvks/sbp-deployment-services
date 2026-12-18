@@ -307,6 +307,16 @@ class ControlPlaneTest {
     }
 
     @Test
+    void consoleSettingsArePublicAndThePageIsLockedDown() throws Exception {
+        mvc.perform(get("/console/config"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.issuer").value("https://issuer.test/realms/sbp"))
+                .andExpect(jsonPath("$.clientId").value("sbp-ds-console"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header()
+                        .string("Content-Security-Policy", containsString("connect-src 'self' https://issuer.test")));
+    }
+
+    @Test
     void meShowsRoles() throws Exception {
         mvc.perform(get("/api/me").with(user("asha", "sbp-ds-releaser", "sbp-ds-viewer")))
                 .andExpect(jsonPath("$.name").value("asha"))

@@ -1,0 +1,44 @@
+# SBP-DS control plane. Addresses here; credentials from the vault through External Secrets (never in Git).
+image:
+  repository: REPLACE/sbp-ds-control-plane     # the registry the image was pushed to
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+replicas: 1                     # the merge check runs in every replica; keep one until it takes a lock
+
+identity:
+  issuerUri: https://id.bank.example/realms/sbp     # Keycloak realm or Entra ID tenant (.../v2.0)
+  rolesClaim: roles                                 # realm_access.roles for Keycloak
+  usernameClaim: preferred_username
+  consoleClientId: sbp-ds-console
+
+database:
+  url: jdbc:postgresql://REPLACE:5432/sbpds
+  user: sbpds
+
+banks:                          # sbp-ds.banks: see control-plane/banks.example.yaml
+  - id: sample-bank-uk
+    repository: aravindvks/sbp-env-sample-bank-uk
+    branch: main
+    workflow: release.yml
+    # argocd: {url: https://argocd.example.internal}   # token from the secret, key SBP_DS_ARGOCD_TOKEN_<BANK>
+
+# The Kubernetes Secret with SBP_DS_DB_PASSWORD, SBP_DS_GITHUB_TOKEN and any SBP_DS_ARGOCD_TOKEN_<BANK>.
+# With externalSecret.enabled the chart asks the cluster's secrets operator to make it from the vault.
+secretName: sbp-ds-control-plane
+externalSecret:
+  enabled: true
+  store: oci-vault              # the cluster's ClusterSecretStore (oci-vault, aws-secrets-manager, azure-key-vault, gcp-secret-manager)
+  data:                         # environment variable -> vault secret name
+    SBP_DS_DB_PASSWORD: sbp-ds-db-password
+    SBP_DS_GITHUB_TOKEN: sbp-ds-github-token
+
+ingress:
+  enabled: false
+  className: ""
+  host: sbp-ds.example.internal
+  tlsSecret: ""                 # a TLS Secret in this namespace
+
+resources:
+  requests: {cpu: 100m, memory: 384Mi}
+  limits: {memory: 768Mi}

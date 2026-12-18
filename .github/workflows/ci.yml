@@ -42,6 +42,46 @@ jobs:
         run: |
           ./gradlew :cli:installDist --no-daemon -q
           cli/build/install/sbp-ds/bin/sbp-ds --help | head -3
+      - uses: azure/setup-helm@v4
+      - name: The control plane's chart renders (with and without its ingress and ExternalSecret)
+        run: |
+          set -x
+          helm lint deploy/helm/sbp-ds-control-plane
+          helm template sbp-ds deploy/helm/sbp-ds-control-plane > /tmp/cp.yaml
+          # A values file, not --set: --set on a list index replaces the whole bank entry.
+          printf '%s\n' 'ingress: {enabled: true, tlsSecret: tls}' 'externalSecret: {enabled: false}' 'banks:' \
+            '  - {id: sample-bank-uk, repository: aravindvks/sbp-env-sample-bank-uk, argocd: {url: "https://argocd.example"}}' > /tmp/v2.yaml
+          helm template sbp-ds deploy/helm/sbp-ds-control-plane -f /tmp/v2.yaml > /tmp/cp2.yaml
+          for k in ConfigMap Deployment Service ExternalSecret; do grep -q "^kind: $k" /tmp/cp.yaml; done
+          grep -q '^kind: Ingress' /tmp/cp2.yaml && ! grep -q '^kind: ExternalSecret' /tmp/cp2.yaml
+          grep -q 'SBP_DS_ARGOCD_TOKEN_SAMPLE_BANK_UK' /tmp/cp2.yaml
+          pip install pyyaml==6.0.2
+          python3 - <<'PY'
+          import yaml
+          docs = [d for d in yaml.safe_load_all(open("/tmp/cp2.yaml")) if d]
+          cm = next(d for d in docs if d["kind"] == "ConfigMap")
+          bank = yaml.safe_load(cm["data"]["banks.yaml"])["sbp-ds"]["banks"][0]
+          assert bank["id"] == "sample-bank-uk" and bank["argocd"]["url"] == "https://argocd.example", bank
+          assert bank["argocd"]["token"] == "${SBP_DS_ARGOCD_TOKEN_SAMPLE_BANK_UK:}", bank
+          print("banks.yaml:", bank)
+          PY
+
+  # The web console: type check, tests, production build.
+  console:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: console
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: console/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm test
+      - run: npm run build
 
   # Renders the hub chart with the generated values, as Argo CD will. Needs read access to the hub repository:
   # a fine-grained token in the secret SBP_IH_READ_TOKEN. Without it the job says so and passes.

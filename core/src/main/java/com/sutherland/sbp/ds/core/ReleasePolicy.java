@@ -74,8 +74,8 @@ public final class ReleasePolicy {
         Optional<Instant> opens = Optional.empty();
         if (!inWindow) {
             opens = env.windows().stream().map(w -> w.nextOpening(now)).min(Comparator.naturalOrder());
-            reasons.add("outside the change windows (" + env.windows().stream().map(ChangeWindow::toString).toList()
-                    + "); next opens " + opens.map(Instant::toString).orElse("?"));
+            reasons.add("outside the change windows (" + String.join("; ", env.windows().stream().map(ChangeWindow::toString).toList())
+                    + "); the next opens at " + opens.map(Instant::toString).orElse("?"));
         }
         boolean approvalsOk = reasons.stream().noneMatch(r -> r.startsWith("needs") || r.startsWith("not requested"));
         return new Decision(reasons.isEmpty(), approvalsOk && !inWindow, opens, reasons);

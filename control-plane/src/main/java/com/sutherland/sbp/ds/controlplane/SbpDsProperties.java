@@ -10,12 +10,21 @@ import org.springframework.http.HttpStatus;
  * secrets operator. Nothing here is a bank's secret.
  */
 @ConfigurationProperties("sbp-ds")
-public record SbpDsProperties(List<Bank> banks, GitHub github, Identity identity) {
+public record SbpDsProperties(List<Bank> banks, GitHub github, Identity identity, Console console) {
 
     public SbpDsProperties {
         banks = banks == null ? List.of() : List.copyOf(banks);
         github = github == null ? new GitHub(null, null) : github;
         identity = identity == null ? new Identity(null, null) : identity;
+        console = console == null ? new Console(null, null) : console;
+    }
+
+    /** The web console's sign-in: a public client (authorization code with PKCE) at the same identity provider. */
+    public record Console(String clientId, String scope) {
+        public Console {
+            clientId = clientId == null || clientId.isBlank() ? "sbp-ds-console" : clientId;
+            scope = scope == null || scope.isBlank() ? "openid profile" : scope;
+        }
     }
 
     /** One bank: its environments repository, and optionally its Argo CD for live status. */

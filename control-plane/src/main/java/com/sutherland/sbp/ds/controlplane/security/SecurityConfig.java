@@ -1,11 +1,13 @@
 package com.sutherland.sbp.ds.controlplane.security;
 
 import com.sutherland.sbp.ds.controlplane.SbpDsProperties;
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
@@ -30,17 +32,29 @@ public class SecurityConfig {
     public static final Set<String> ROLES = Set.of(VIEWER, RELEASER, APPROVER);
 
     @Bean
-    SecurityFilterChain api(HttpSecurity http, SbpDsProperties properties) throws Exception {
+    SecurityFilterChain api(HttpSecurity http, SbpDsProperties properties,
+                            @Value("${spring.security.oauth2.resourceserver.jwt.issuer-uri}") String issuer) throws Exception {
         http.csrf(c -> c.disable())                       // bearer tokens only, no cookies
                 .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                // The console's page may reach only this server and the identity provider.
+                .headers(h -> h.contentSecurityPolicy(c -> c.policyDirectives(contentSecurityPolicy(issuer))))
                 .authorizeHttpRequests(a -> a
                         .requestMatchers("/actuator/health/**", "/actuator/info").permitAll()
+                        // The web console's files and its sign-in settings (step 5); its data needs sign-in like the CLI's.
+                        .requestMatchers(HttpMethod.GET, "/", "/index.html", "/favicon.svg", "/assets/**", "/console/config").permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/banks/*/environments/*/releases").hasAuthority(RELEASER)
                         .requestMatchers(HttpMethod.POST, "/api/banks/*/pulls/**").hasAuthority(APPROVER)
                         .requestMatchers(HttpMethod.GET, "/api/**").hasAnyAuthority(VIEWER, RELEASER, APPROVER)
                         .anyRequest().denyAll())
                 .oauth2ResourceServer(o -> o.jwt(j -> j.jwtAuthenticationConverter(converter(properties.identity()))));
         return http.build();
+    }
+
+    static String contentSecurityPolicy(String issuer) {
+        URI u = URI.create(issuer);
+        String origin = u.getScheme() + "://" + u.getAuthority();
+        return "default-src 'self'; connect-src 'self' " + origin + "; img-src 'self' data:; style-src 'self'; font-src 'self'; "
+                + "frame-src " + origin + "; frame-ancestors 'none'; base-uri 'self'; form-action 'self' " + origin;
     }
 
     static JwtAuthenticationConverter converter(SbpDsProperties.Identity identity) {
