@@ -45,10 +45,13 @@ jobs:
       - uses: azure/setup-helm@v4
       - name: The control plane's chart renders (with and without its ingress and ExternalSecret)
         run: |
+          set -x
           helm lint deploy/helm/sbp-ds-control-plane
           helm template sbp-ds deploy/helm/sbp-ds-control-plane > /tmp/cp.yaml
-          helm template sbp-ds deploy/helm/sbp-ds-control-plane --set ingress.enabled=true,ingress.tlsSecret=tls \
-            --set externalSecret.enabled=false --set 'banks[0].argocd.url=https://argocd.example' > /tmp/cp2.yaml
+          # A values file, not --set: --set on a list index replaces the whole bank entry.
+          printf '%s\n' 'ingress: {enabled: true, tlsSecret: tls}' 'externalSecret: {enabled: false}' 'banks:' \
+            '  - {id: sample-bank-uk, repository: aravindvks/sbp-env-sample-bank-uk, argocd: {url: "https://argocd.example"}}' > /tmp/v2.yaml
+          helm template sbp-ds deploy/helm/sbp-ds-control-plane -f /tmp/v2.yaml > /tmp/cp2.yaml
           for k in ConfigMap Deployment Service ExternalSecret; do grep -q "^kind: $k" /tmp/cp.yaml; done
           grep -q '^kind: Ingress' /tmp/cp2.yaml && ! grep -q '^kind: ExternalSecret' /tmp/cp2.yaml
           grep -q 'SBP_DS_ARGOCD_TOKEN_SAMPLE_BANK_UK' /tmp/cp2.yaml
